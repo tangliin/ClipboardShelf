@@ -1,5 +1,8 @@
 using System;
 using System.IO;
+using System.Drawing;
+using System.Drawing.Imaging;
+using System.Security.Cryptography;
 
 namespace ClipboardShelf
 {
@@ -17,11 +20,82 @@ namespace ClipboardShelf
             try
             {
                 CheckHistory(root);
+                CheckMedia(Path.Combine(root,"media-upgrade"));
                 CheckSearchOrder(Path.Combine(root, "search-order"));
                 CheckResultRows();
                 Console.WriteLine("StoreCheck passed: persistence, deduplication, multi-term search, pin order, filters, expiry, failed writes and corruption.");
             }
             finally { Directory.Delete(root, true); }
+        }
+
+        private static void CheckMedia(string root)
+        {
+            Directory.CreateDirectory(root);
+            DateTime now = DateTime.UtcNow;
+            Guid legacyId = Guid.NewGuid();
+            // Write the actual v1.4 SCP1 layout independently of the new writer.
+            string legacy = Path.Combine(root,legacyId.ToString("N") + ".clip");
+            using (var stream = new MemoryStream())
+            using (var writer = new BinaryWriter(stream))
+            using (var sha = SHA256.Create())
+            {
+                writer.Write(0x31504353); writer.Write(now.Ticks); writer.Write(true);
+                foreach (string value in new string[] { "旧收藏", "原有内容" })
+                {
+                    writer.Write(value.Length);
+                    foreach (char c in value) writer.Write((ushort)c);
+                }
+                writer.Flush();
+                writer.Write(sha.ComputeHash(stream.ToArray())); writer.Flush();
+                File.WriteAllBytes(legacy,stream.ToArray());
+            }
+            byte[] oldBytes = File.ReadAllBytes(legacy);
+            var store = new HistoryStore(root,delegate { return now; });
+            Check(store.Search("旧收藏",null,null,true,1)[0].Id == legacyId,"v1.4 upgrade preserves identity and favorite");
+            byte[] png;
+            using (var image = new Bitmap(3,2,PixelFormat.Format32bppArgb))
+            using (var stream = new MemoryStream())
+            {
+                image.SetPixel(0,0,Color.FromArgb(125,94,62,33)); image.Save(stream,ImageFormat.Png);
+                png = stream.ToArray();
+            }
+            store.AddImage(png);
+            Clip pic = store.Search("",null,null,false,3)[0];
+            string blob = Path.Combine(root,pic.Id.ToString("N") + ".clipimage");
+            File.SetLastWriteTimeUtc(blob,now.AddDays(-2));
+            var modified = File.GetLastWriteTimeUtc(blob);
+            store.SetFavorite(pic.Id,true,"海报");
+            now = now.AddMinutes(2);
+            store.AddImage(png);
+            Check(File.GetLastWriteTimeUtc(blob) == modified,"renaming and recopying preserve the image payload");
+            string[] group = { @"C:\样例\第一篇.txt", @"C:\样例\第二篇.txt" };
+            store.AddFiles(group);
+            store.AddFiles(group);
+            store = new HistoryStore(root,delegate { return now; });
+            pic = store.Search("海报",null,null,true,3)[0];
+            Check(pic.ImageWidth == 3 && pic.ImageHeight == 2 && pic.CopiedUtc == now && pic.ImageByteCount == png.Length &&
+                Convert.ToBase64String(store.ReadImage(pic)) == Convert.ToBase64String(png),"durable PNG bytes, dimensions and dedup");
+            var files = store.Search("第二篇",null,null,false,4);
+            Check(files.Count == 1 && files[0].FileCount == 2 && files[0].FilePaths[0] == group[0] &&
+                files[0].FilePaths[1] == group[1], "ordered complete file group persisted, searchable and deduplicated");
+            Check(store.Search("",null,null,false,1).Count == 1 && store.Search("",null,null,false,0).Count == 3,
+                "text filter excludes images and files");
+            bool invalid = false;
+            try { store.AddFiles(new string[] { group[0], "C:relative" }); } catch (InvalidDataException) { invalid = true; }
+            Check(invalid && store.Search("",null,null,false,4).Count == 1,"invalid file prevents storing any subset");
+            invalid = false;
+            try { store.AddImage(new byte[HistoryStore.MaxImageBytes+1]); } catch (InvalidDataException) { invalid = true; }
+            Check(invalid,"oversized encoded image rejected");
+            byte[] huge = (byte[])png.Clone(); huge[16] = 0x40;
+            invalid = false;
+            try { store.AddImage(huge); } catch (InvalidDataException) { invalid = true; }
+            Check(invalid,"oversized dimensions rejected before decode");
+            now = now.AddDays(31);
+            store.Prune();
+            Check(store.Search("",null,null,false,4).Count == 0 && File.Exists(blob),"expired group pruned, favorite image survives");
+            store.SetFavorite(pic.Id,false,"");
+            Check(!File.Exists(blob) && store.Search("",null,null,false,3).Count == 0,"expired favorite cleanup deletes image payload");
+            Check(Convert.ToBase64String(oldBytes) == Convert.ToBase64String(File.ReadAllBytes(legacy)), "untouched legacy file is byte-identical");
         }
 
         private static string[] Marked(string text, System.Collections.Generic.List<MatchSpan> hits)
