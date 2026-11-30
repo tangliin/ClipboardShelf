@@ -17,8 +17,8 @@ struct ShortcutChord: Equatable {
     fileprivate let modifiers: UInt32
     private let keyName: String
 
-    static let standard = ShortcutChord(keyCode: UInt32(kVK_ANSI_V),
-                                        modifiers: UInt32(controlKey | shiftKey), keyName: "V")
+    static let standard = ShortcutChord(keyCode: UInt32(kVK_ANSI_Grave),
+                                        modifiers: UInt32(cmdKey), keyName: "`")
     private static let preferenceKey = "historyShortcut"
     private static let knownModifiers = UInt32(controlKey | optionKey | shiftKey | cmdKey)
     private static let requiredModifiers = UInt32(controlKey | optionKey | cmdKey)

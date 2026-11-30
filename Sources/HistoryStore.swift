@@ -73,6 +73,7 @@ final class HistoryStore {
         }
         database = handle
         sqlite3_busy_timeout(handle, 5000)
+        try registerSearchMatcher()
         try execute("PRAGMA secure_delete = ON;")
         try execute("BEGIN IMMEDIATE;")
         do {
@@ -100,6 +101,40 @@ final class HistoryStore {
     }
 
     deinit { sqlite3_close(database) }
+
+    private func registerSearchMatcher() throws {
+        // SQLite owns the parsed query for the lifetime of this bound argument; it can
+        // discard the cache at any time. No query or item data is interpolated into SQL.
+        try check(sqlite3_create_function_v2(database, "clip_matches", 3, SQLITE_UTF8 | SQLITE_DETERMINISTIC,
+                                              nil, { context, _, args in
+            guard let context, let args,
+                  let text = HistoryStore.searchValue(args[1]),
+                  let alias = HistoryStore.searchValue(args[2]) else {
+                sqlite3_result_error_nomem(context)
+                return
+            }
+            let terms: SearchTerms
+            if let cached = sqlite3_get_auxdata(context, 0) {
+                terms = Unmanaged<SearchTerms>.fromOpaque(cached).takeUnretainedValue()
+            } else {
+                guard let query = HistoryStore.searchValue(args[0]) else {
+                    sqlite3_result_error_nomem(context)
+                    return
+                }
+                terms = SearchTerms(query as String)
+                sqlite3_set_auxdata(context, 0, Unmanaged.passRetained(terms).toOpaque()) { pointer in
+                    if let pointer { Unmanaged<SearchTerms>.fromOpaque(pointer).release() }
+                }
+            }
+            sqlite3_result_int(context, terms.matches(text: text, alias: alias) ? 1 : 0)
+        }, nil, nil, nil))
+    }
+
+    private static func searchValue(_ value: OpaquePointer?) -> NSString? {
+        guard let bytes = sqlite3_value_text(value) else { return nil }
+        let buffer = UnsafeBufferPointer(start: bytes, count: Int(sqlite3_value_bytes(value)))
+        return String(decoding: buffer, as: UTF8.self) as NSString
+    }
 
     private func migrateToVersion2() throws {
         // Classify old rows inside SQLite without loading the entire history into memory.
@@ -144,9 +179,8 @@ final class HistoryStore {
     func search(_ query: String, filter: HistoryFilter, limit: Int, offset: Int) throws -> [Clip] {
         guard limit > 0 else { return [] }
         var conditions: [String] = []
-        if !query.isEmpty {
-            conditions.append("(instr(lower(text), lower(?3)) > 0 OR instr(lower(favorite_name), lower(?3)) > 0)")
-        }
+        let hasTerms = query.contains { !$0.isWhitespace }
+        if hasTerms { conditions.append("clip_matches(?3, text, favorite_name)") }
         if filter.start != nil { conditions.append("copied_at >= ?4") }
         if filter.end != nil { conditions.append("copied_at < ?5") }
         if filter.favoritesOnly { conditions.append("is_favorite = 1") }
@@ -162,7 +196,7 @@ final class HistoryStore {
             """) { stmt in
             try check(sqlite3_bind_int64(stmt, 1, Int64(limit)))
             try check(sqlite3_bind_int64(stmt, 2, Int64(max(offset, 0))))
-            if !query.isEmpty { try bind(query, to: stmt, at: 3) }
+            if hasTerms { try bind(query, to: stmt, at: 3) }
             if let start = filter.start { try check(sqlite3_bind_double(stmt, 4, start.timeIntervalSince1970)) }
             if let end = filter.end { try check(sqlite3_bind_double(stmt, 5, end.timeIntervalSince1970)) }
             var clips: [Clip] = []

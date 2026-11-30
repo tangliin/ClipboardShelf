@@ -79,16 +79,16 @@ final class ClipPreview: NSObject {
             .font: NSFont.preferredFont(forTextStyle: .body), .foregroundColor: NSColor.textColor
         ])
         var first: NSRange?
-        if !query.isEmpty {
-            let original = text as NSString
+        let original = text as NSString
+        for word in SearchTerms(query).words {
             var start = 0
             while start < original.length {
                 let rest = NSRange(location: start, length: original.length - start)
-                let match = original.range(of: query, options: [.caseInsensitive, .literal], range: rest)
+                let match = original.range(of: word, options: SearchTerms.options, range: rest)
                 guard match.location != NSNotFound, match.length > 0 else { break }
                 contents.addAttributes([.backgroundColor: NSColor.findHighlightColor,
                                         .foregroundColor: NSColor.black], range: match)
-                if first == nil { first = match }
+                if match.location < (first?.location ?? NSNotFound) { first = match }
                 start = NSMaxRange(match)
             }
         }
