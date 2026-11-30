@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.IO;
 using System.Windows.Forms;
 
 namespace ClipboardShelf
@@ -8,7 +9,7 @@ namespace ClipboardShelf
     internal sealed class HistoryWindow : Form
     {
         private readonly HistoryStore store;
-        private readonly Action<string> copy;
+        private readonly Action<Clip> copy;
         private readonly Action settings;
         private readonly SearchBox search = new SearchBox();
         private readonly ComboBox scope = new ComboBox();
@@ -43,7 +44,7 @@ namespace ClipboardShelf
         private bool adjustingRange;
         private bool calendarOpen;
 
-        public HistoryWindow(HistoryStore store, Action<string> copy, Action settings)
+        public HistoryWindow(HistoryStore store, Action<Clip> copy, Action settings)
         {
             this.store = store;
             this.copy = copy;
@@ -97,7 +98,7 @@ namespace ClipboardShelf
             filters.TabIndex = 3;
             SetupPicker(scope, "记录范围", "全部记录", "收藏夹");
             SetupPicker(period, "复制日期", "全部日期", "今天", "昨天", "近7天", "上周", "自定义日期");
-            SetupPicker(kind, "内容类型", "全部类型", "文本", "链接");
+            SetupPicker(kind, "内容类型", "全部类型", "文本", "链接", "图片", "文件");
             filters.Controls.AddRange(new Control[] { scope, period, kind });
             body.Controls.Add(filters, 0, 1);
 
@@ -134,7 +135,7 @@ namespace ClipboardShelf
             list.HandleCreated += delegate { UpdateRowMetrics(); };
             list.FontChanged += delegate { UpdateRowMetrics(); };
             list.RetrieveVirtualItem += RetrieveRow;
-            list.SelectedIndexChanged += delegate { UpdateButtons(); };
+            list.SelectedIndexChanged += delegate { UpdateButtons(); ShowResultCount(); };
             list.SizeChanged += delegate { ResizeColumns(); };
             list.MouseDoubleClick += delegate(object sender, MouseEventArgs e)
             {
@@ -233,7 +234,12 @@ namespace ClipboardShelf
 
         private void SyncAutoPaste()
         {
-            use.Text = AutoPasteEnabled ? "粘贴所选" : "复制所选";
+            use.Text = AutoPasteSelection ? "粘贴所选" : "复制所选";
+        }
+
+        private bool AutoPasteSelection
+        {
+            get { Clip clip = Selected; return AutoPasteEnabled && (clip == null || clip.Kind < 3); }
         }
 
         internal CheckBox CreatePasteOption(Label feedback)
@@ -379,15 +385,59 @@ namespace ClipboardShelf
             ResultRow result;
             if (!displayRows.TryGetValue(e.ItemIndex, out result))
             {
-                result = resultSearch.Row(clip.Text, clip.Name);
+                result = DescribeRow(clip);
                 if (displayRows.Count >= 256) displayRows.Clear();
                 displayRows[e.ItemIndex] = result;
             }
             // Keep the native item's accessible text meaningful even when custom drawing is active.
             string description = (e.ItemIndex + 1) + ". " + (clip.Favorite ? "收藏　" : "") + result.Title
                 + (String.IsNullOrEmpty(result.Snippet) ? "" : "　" + result.Snippet) + "　"
-                + (clip.IsLink ? "链接" : "文本") + "　" + clip.CopiedUtc.ToLocalTime().ToString("g");
+                + KindLabel(clip) + "　" + clip.CopiedUtc.ToLocalTime().ToString("g");
             e.Item = new ListViewItem(description) { Tag = result };
+        }
+
+        private ResultRow DescribeRow(Clip clip)
+        {
+            if (clip.Kind == 3)
+            {
+                string size = clip.ImageByteCount < 1024 ? clip.ImageByteCount + " B" :
+                    clip.ImageByteCount < 1024 * 1024 ? (clip.ImageByteCount / 1024d).ToString("0.#") + " KB" :
+                    (clip.ImageByteCount / (1024d * 1024)).ToString("0.#") + " MB";
+                return resultSearch.Row(clip.Text + "\r\nPNG · " + size, clip.Name);
+            }
+            if (clip.Kind != 4) return resultSearch.Row(clip.Text, clip.Name);
+
+            string[] paths = clip.FilePaths;
+            bool named = !String.IsNullOrWhiteSpace(clip.Name);
+            string title = named ? clip.Name : FileName(paths[0]);
+            if (paths.Length == 1 || !String.IsNullOrWhiteSpace(search.Text))
+                return resultSearch.Row(clip.Text, title);
+
+            // Keep the common unfiltered row small, even for a long shell selection.
+            int startAt = named ? 0 : 1;
+            int count = Math.Min(3, paths.Length - startAt);
+            var names = new string[count];
+            for (int i = 0; i < count; i++) names[i] = FileName(paths[startAt + i]);
+            string summary = String.Join(" · ", names) + (startAt + count < paths.Length ? " …" : "");
+            return resultSearch.Row(summary, title);
+        }
+
+        private static string FileName(string path)
+        {
+            string trimmed = path.TrimEnd('\\', '/');
+            int slash = Math.Max(trimmed.LastIndexOf('\\'), trimmed.LastIndexOf('/'));
+            return slash >= 0 ? trimmed.Substring(slash + 1) : path;
+        }
+
+        private static string KindLabel(Clip clip)
+        {
+            switch (clip.Kind)
+            {
+                case 2: return "链接";
+                case 3: return "图片";
+                case 4: return "文件 · " + clip.FileCount + " 项";
+                default: return "文本";
+            }
         }
 
         private void ResizeColumns()
@@ -453,11 +503,18 @@ namespace ClipboardShelf
             TextRenderer.DrawText(e.Graphics, (e.ItemIndex + 1).ToString(), list.Font, number,
                 contrast ? foreground : (e.ItemIndex < 9 ? Jade : Muted), LineFlags | TextFormatFlags.HorizontalCenter);
             string when = RowTime(clip.CopiedUtc.ToLocalTime());
-            string type = (clip.Favorite ? "★ 收藏 · " : "") + (clip.IsLink ? "链接" : "文本");
+            string type = (clip.Favorite ? "★ 收藏 · " : "") + KindLabel(clip);
             int timeWidth = Math.Max(TextRenderer.MeasureText(e.Graphics, when, list.Font, Size.Empty, TextFormatFlags.NoPadding).Width,
                 TextRenderer.MeasureText(e.Graphics, type, list.Font, Size.Empty, TextFormatFlags.NoPadding).Width) + gap;
             int right = r.Right - gap;
             int itemX = number.Right + gap;
+            if (clip.Kind == 3 || clip.Kind == 4)
+            {
+                int glyph = Math.Max(12, list.Font.Height);
+                DrawMediaGlyph(e.Graphics, new Rectangle(itemX, r.Y + (r.Height - glyph) / 2, glyph, glyph),
+                    clip.Kind == 3, contrast ? foreground : Jade);
+                itemX += glyph + gap;
+            }
             int itemWidth = Math.Max(1, right - timeWidth - gap - itemX);
             int titleY = r.Y + (r.Height - titleLineHeight - detailLineHeight) / 2;
             int detailY = titleY + titleLineHeight + 1;
@@ -472,6 +529,26 @@ namespace ClipboardShelf
             meta.Height = detailLineHeight;
             TextRenderer.DrawText(e.Graphics, type, list.Font, meta, secondary, LineFlags | TextFormatFlags.Right);
             if (selected && list.Focused) ControlPaint.DrawFocusRectangle(e.Graphics, Rectangle.Inflate(r, -1, -1), foreground, background);
+        }
+
+        private static void DrawMediaGlyph(Graphics graphics, Rectangle area, bool image, Color color)
+        {
+            int x = area.X, y = area.Y, s = area.Width - 2;
+            using (var pen = new Pen(color, Math.Max(1f, graphics.DpiX / 96f)))
+            {
+                if (image)
+                {
+                    graphics.DrawRectangle(pen, x, y + s / 8, s, s * 3 / 4);
+                    graphics.DrawLines(pen, new Point[] { new Point(x + s / 8, y + s * 3 / 4),
+                        new Point(x + s / 2, y + s / 3), new Point(x + s * 7 / 8, y + s * 3 / 4) });
+                }
+                else
+                {
+                    graphics.DrawPolygon(pen, new Point[] { new Point(x + s / 8, y), new Point(x + s * 5 / 8, y),
+                        new Point(x + s * 7 / 8, y + s / 4), new Point(x + s * 7 / 8, y + s), new Point(x + s / 8, y + s) });
+                    graphics.DrawLine(pen, x + s / 3, y + s * 5 / 8, x + s * 2 / 3, y + s * 5 / 8);
+                }
+            }
         }
 
         private static void DrawLine(Graphics graphics, Rectangle rect, string text, List<MatchSpan> matches,
@@ -515,11 +592,14 @@ namespace ClipboardShelf
             star.Enabled = preview.Enabled = remove.Enabled = use.Enabled = hasClip;
             rename.Enabled = hasClip && clip.Favorite;
             star.Text = rename.Enabled ? "取消收藏" : "收藏";
+            preview.Text = hasClip && clip.Kind == 3 ? "图片预览" : hasClip && clip.Kind == 4 ? "文件列表" : "全文预览";
+            SyncAutoPaste();
         }
 
         private void ShowResultCount()
         {
-            string action = AutoPasteEnabled ? "回车粘贴" : "回车复制";
+            string action = AutoPasteSelection ? "回车粘贴" : "回车复制";
+            if (AutoPasteEnabled && !AutoPasteSelection) action += "，到支持该格式的位置按 Ctrl+V";
             SetStatus(rows.Count == 0 ? "没有匹配的记录。" :
                 rows.Count + " 条记录　·　" + action + "　·　Ctrl+1–9 取用　·　Tab 进入列表，空格预览", false);
         }
@@ -539,7 +619,7 @@ namespace ClipboardShelf
         private void UseClip(Clip clip)
         {
             Hide();
-            try { copy(clip.Text); }
+            try { copy(clip); }
             catch (Exception ex)
             {
                 Show();
@@ -602,19 +682,46 @@ namespace ClipboardShelf
         {
             Clip clip = Selected;
             if (clip == null) return;
-            using (var dialog = MakeDialog("全文预览", new Size(620, 375)))
+            try { ShowPreview(clip); }
+            catch (Exception ex) { SetStatus("无法预览：" + ex.Message, true); }
+            list.Focus();
+        }
+
+        private void ShowPreview(Clip clip)
+        {
+            string caption = clip.Kind == 3 ? "图片预览" : clip.Kind == 4 ? "文件列表" : "全文预览";
+            using (var stream = clip.Kind == 3 ? new MemoryStream(store.ReadImage(clip), false) : null)
+            using (var image = stream != null ? Image.FromStream(stream) : null)
+            using (var dialog = MakeDialog(caption, new Size(620, 375)))
             {
                 dialog.MinimumSize = new Size(310, 200);
-                var text = new RichTextBox { Dock = DockStyle.Fill, ReadOnly = true, DetectUrls = false,
-                    BackColor = SystemColors.Window, Font = Font, HideSelection = false, AccessibleName = "记录全文" };
-                text.Text = clip.Text;
+                Control content;
+                if (image != null)
+                {
+                    content = new PictureBox { Image = image, SizeMode = PictureBoxSizeMode.Zoom,
+                        BackColor = SystemColors.Window, AccessibleName = "剪贴板图片" };
+                }
+                else if (clip.Kind == 4) content = MakeFileList(clip.FilePaths);
+                else
+                {
+                    var text = new RichTextBox { ReadOnly = true, DetectUrls = false, BackColor = SystemColors.Window,
+                        Font = Font, HideSelection = false, AccessibleName = "记录全文", Text = clip.Text };
+                    dialog.Shown += delegate { text.Focus(); HighlightTerms(text, search.Text); };
+                    content = text;
+                }
+                content.Dock = DockStyle.Fill;
                 var close = MakeButton("关闭");
                 close.DialogResult = DialogResult.Cancel;
                 var buttons = MakeRow();
                 buttons.Dock = DockStyle.Bottom;
                 buttons.FlowDirection = FlowDirection.RightToLeft;
                 buttons.Controls.Add(close);
-                dialog.Controls.Add(text);
+                if (clip.Kind >= 3)
+                {
+                    buttons.Controls.Add(MakeLabel(clip.Kind == 3 ? clip.ImageWidth + " × " + clip.ImageHeight + " 像素" : KindLabel(clip)));
+                    dialog.Shown += delegate { if (content.CanFocus) content.Focus(); };
+                }
+                dialog.Controls.Add(content);
                 dialog.Controls.Add(buttons);
                 dialog.CancelButton = close;
                 dialog.KeyPreview = true;
@@ -626,15 +733,41 @@ namespace ClipboardShelf
                         dialog.DialogResult = DialogResult.Cancel;
                     }
                 };
-                string query = search.Text;
-                dialog.Shown += delegate
-                {
-                    text.Focus();
-                    HighlightTerms(text, query);
-                };
                 dialog.ShowDialog(this);
             }
-            list.Focus();
+        }
+
+        private static ListView MakeFileList(string[] paths)
+        {
+            var files = new ListView { View = View.Details, FullRowSelect = true, MultiSelect = false,
+                HideSelection = false, VirtualMode = true, AccessibleName = "记录中的文件路径",
+                HeaderStyle = ColumnHeaderStyle.Nonclickable, ShowItemToolTips = true };
+            files.Columns.Add("名称", 175);
+            files.Columns.Add("原路径", 425);
+            files.RetrieveVirtualItem += delegate(object sender, RetrieveVirtualItemEventArgs e)
+            {
+                string path = paths[e.ItemIndex];
+                e.Item = new ListViewItem(new string[] { FileName(path), path }) { ToolTipText = path };
+            };
+            files.VirtualListSize = paths.Length;
+            int pathWidth = 0;
+            Action resize = delegate
+            {
+                int nameWidth = Math.Min(220, Math.Max(90, files.ClientSize.Width / 3));
+                files.Columns[0].Width = nameWidth;
+                files.Columns[1].Width = Math.Max(pathWidth, files.ClientSize.Width - nameWidth - 4);
+            };
+            files.SizeChanged += delegate { resize(); };
+            files.SelectedIndexChanged += delegate
+            {
+                if (files.SelectedIndices.Count == 0) return;
+                // Make a selected long path horizontally scrollable without measuring the whole file list.
+                string path = paths[files.SelectedIndices[0]];
+                pathWidth = TextRenderer.MeasureText(path, files.Font, Size.Empty,
+                    TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix).Width + 12;
+                resize();
+            };
+            return files;
         }
 
         private static void HighlightTerms(RichTextBox box, string query)

@@ -152,16 +152,16 @@ namespace ClipboardShelf
         {
             if (paused || closing || remainingAttempts == 0) return;
             --remainingAttempts;
-            string text;
+            CapturedItem item;
             uint sequence;
-            if (!ClipboardReader.TryRead(window.Handle, lastSequence, out sequence, out text))
+            if (!ClipboardReader.TryReadItem(window.Handle, lastSequence, out sequence, out item))
             {
                 if (remainingAttempts > 0) retry.Start();
                 return;
             }
             lastSequence = sequence;
-            if (String.IsNullOrEmpty(text)) return;
-            try { store.Add(text); history.RefreshHistory(); }
+            if (item == null) return;
+            try { item.Save(store); history.RefreshHistory(); }
             catch (Exception) { WarnStorage(); }
         }
 
@@ -173,21 +173,16 @@ namespace ClipboardShelf
             history.ShowHistory();
         }
 
-        private void CopyOriginal(string text)
+        private void CopyOriginal(Clip clip)
         {
             autoPaste.BeginCopy(); // Claim the selection before OLE can pump the queued panel dismissal.
-            // The marker travels with this exact clipboard item. A later external copy never inherits
-            // a suppression window, even if it arrives before our notification is delivered.
-            var data = new DataObject();
-            data.SetText(text, TextDataFormat.UnicodeText);
-            byte[] nonce = Guid.NewGuid().ToByteArray();
-            using (var marker = new MemoryStream(nonce))
-            {
-                data.SetData(ClipboardReader.OwnFormat, false, marker);
-                Clipboard.SetDataObject(data, true, 4, 35);
-            }
-            uint sequence = autoPasteEnabled ? ClipboardReader.ConfirmedWrite(window.Handle, nonce) : 0;
-            autoPaste.AfterCopy(autoPasteEnabled, sequence, delegate(string hint)
+            byte[] nonce;
+            try { nonce = MediaClipboard.Write(store,clip); }
+            catch { autoPaste.Cancel(); throw; }
+            // Existing focus verification is for editable text, not Explorer or image-editor canvases.
+            bool direct = autoPasteEnabled && clip.Kind < 3;
+            uint sequence = direct ? ClipboardReader.ConfirmedWrite(window.Handle,nonce) : 0;
+            autoPaste.AfterCopy(direct,sequence,delegate(string hint)
             {
                 history.ShowPasteHint(hint);
                 if (autoPasteEnabled && !history.Visible && !closing) Notify(hint);
@@ -432,8 +427,8 @@ namespace ClipboardShelf
     {
         internal const string OwnFormat = "ClipboardShelf.RestoredText";
         private static readonly uint[] excluded = Formats(OwnFormat, "ExcludeClipboardContentFromMonitorProcessing",
-            "Clipboard Viewer Ignore", "application/x-kde-passwordManagerHint", "PNG", "image/png", "image/jpeg",
-            "JFIF", "FileGroupDescriptor", "FileGroupDescriptorW");
+            "Clipboard Viewer Ignore", "application/x-kde-passwordManagerHint");
+        private static readonly uint[] virtualFiles = Formats("FileGroupDescriptor", "FileGroupDescriptorW");
         private static readonly uint historyAllowed = Native.RegisterClipboardFormat("CanIncludeInClipboardHistory");
 
         private static uint[] Formats(params string[] names)
@@ -477,38 +472,72 @@ namespace ClipboardShelf
 
         internal static bool TryRead(IntPtr owner, uint lastSequence, out uint sequence, out string text)
         {
+            CapturedItem item;
+            bool read = TryReadItem(owner,lastSequence,out sequence,out item);
+            text = item == null ? null : item.Text;
+            return read;
+        }
+
+        internal static bool TryReadItem(IntPtr owner, uint lastSequence, out uint sequence, out CapturedItem item)
+        {
             sequence = lastSequence;
-            text = null;
-            if (!Native.OpenClipboard(owner)) return false;
-            try
+            item = null;
+            uint expected = 0;
+            int cursor = 0;
+            while (true)
             {
-                sequence = Native.GetClipboardSequenceNumber();
-                if (sequence == lastSequence) return true;
-                if (!Native.IsClipboardFormatAvailable(13) || Native.IsClipboardFormatAvailable(15) ||
-                    Native.IsClipboardFormatAvailable(2) || Native.IsClipboardFormatAvailable(8) ||
-                    Native.IsClipboardFormatAvailable(17) || Native.IsClipboardFormatAvailable(3) ||
-                    Native.IsClipboardFormatAvailable(14)) return true; // Files, bitmaps and metafiles.
-                foreach (uint format in excluded)
-                    if (Native.IsClipboardFormatAvailable(format)) return true;
-                if (Disallowed(historyAllowed)) return true;
-                IntPtr data = Native.GetClipboardData(13);
-                if (data == IntPtr.Zero) return false;
-                ulong chars = Native.GlobalSize(data).ToUInt64() / 2;
-                if (chars == 0 || chars > Int32.MaxValue) return true;
-                IntPtr pointer = Native.GlobalLock(data);
-                if (pointer == IntPtr.Zero) return false;
+                Func<byte[]> image = null;
+                if (!Native.OpenClipboard(owner)) return false;
                 try
                 {
-                    string buffer = Marshal.PtrToStringUni(pointer, (int)chars);
-                    int end = buffer.IndexOf('\0');
-                    text = end < 0 ? buffer : buffer.Substring(0, end);
+                    uint before = Native.GetClipboardSequenceNumber();
+                    if (before == lastSequence) return true;
+                    if (cursor > 0 && before != expected) return false;
+                    expected = before;
+                    if (!Disallowed(historyAllowed) && !Array.Exists(excluded,Native.IsClipboardFormatAvailable))
+                    {
+                        if (Native.IsClipboardFormatAvailable(15))
+                        {
+                            string[] paths = MediaClipboard.ReadPaths(Native.GetClipboardData(15));
+                            if (paths != null) item = new CapturedItem { Paths = paths };
+                        }
+                        else if (!Array.Exists(virtualFiles,Native.IsClipboardFormatAvailable))
+                        {
+                            if (MediaClipboard.IsImageOffered()) image = MediaClipboard.NextOpenImage(ref cursor);
+                            else if (!Native.IsClipboardFormatAvailable(3) && !Native.IsClipboardFormatAvailable(14) &&
+                                     Native.IsClipboardFormatAvailable(13))
+                            {
+                                IntPtr data = Native.GetClipboardData(13);
+                                if (data == IntPtr.Zero) return false;
+                                ulong chars = Native.GlobalSize(data).ToUInt64() / 2;
+                                if (chars > 0 && chars <= Int32.MaxValue)
+                                {
+                                    IntPtr pointer = Native.GlobalLock(data);
+                                    if (pointer == IntPtr.Zero) return false;
+                                    try
+                                    {
+                                        string buffer = Marshal.PtrToStringUni(pointer,(int)chars);
+                                        int end = buffer.IndexOf('\0');
+                                        if (end != 0) item = new CapturedItem { Text = end < 0 ? buffer : buffer.Substring(0,end) };
+                                    }
+                                    finally { Native.GlobalUnlock(data); }
+                                }
+                            }
+                        }
+                    }
+                    if (Native.GetClipboardSequenceNumber() != before) { item = null; return false; }
                 }
-                finally { Native.GlobalUnlock(data); }
-                // Delayed rendering can advance the sequence while holding the clipboard lock.
-                sequence = Native.GetClipboardSequenceNumber();
+                finally { Native.CloseClipboard(); }
+                if (image != null)
+                {
+                    byte[] png = image();
+                    if (Native.GetClipboardSequenceNumber() != expected) return false;
+                    if (png == null) continue; // Try another native format from the same revision.
+                    item = new CapturedItem { Png = png };
+                }
+                sequence = expected;
                 return true;
             }
-            finally { Native.CloseClipboard(); }
         }
     }
 

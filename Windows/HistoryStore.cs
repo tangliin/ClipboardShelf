@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Drawing;
+using System.Drawing.Imaging;
 using System.Security.Cryptography;
 
 namespace ClipboardShelf
@@ -12,7 +14,33 @@ namespace ClipboardShelf
         public string Name { get; private set; }
         public DateTime CopiedUtc { get; private set; }
         public bool Favorite { get; private set; }
-        public bool IsLink { get; private set; }
+        public int Kind { get; private set; } // 1 text, 2 link, 3 image, 4 file references
+        public bool IsLink { get { return Kind == 2; } }
+        public int ImageWidth { get; private set; }
+        public int ImageHeight { get; private set; }
+        public int ImageByteCount { get; private set; }
+        internal string ImageHash { get; private set; }
+        private string[] paths = new string[0];
+        public int FileCount { get { return paths.Length; } }
+        public string[] FilePaths { get { return (string[])paths.Clone(); } }
+
+        internal static Clip ImageItem(Guid id, DateTime date, bool star, string name, int w, int h, int count, string digest)
+        {
+            return new Clip(id, "图片 " + w + " × " + h, date, star, name) {
+                Kind = 3, ImageWidth = w, ImageHeight = h, ImageByteCount = count, ImageHash = digest };
+        }
+
+        internal static Clip FileItem(Guid id, DateTime date, bool star, string name, string[] paths)
+        {
+            return new Clip(id, String.Join(Environment.NewLine, paths), date, star, name) { Kind = 4, paths = (string[])paths.Clone() };
+        }
+
+        internal Clip With(Guid id, DateTime date, bool favorite, string name)
+        {
+            var updated = (Clip)MemberwiseClone();
+            updated.Id = id; updated.CopiedUtc = date; updated.Favorite = favorite; updated.Name = name;
+            return updated;
+        }
 
         internal Clip(Guid id, string text, DateTime copiedUtc, bool favorite, string name)
         {
@@ -21,7 +49,7 @@ namespace ClipboardShelf
             CopiedUtc = copiedUtc;
             Favorite = favorite;
             Name = name;
-            IsLink = IsWebAddress(text);
+            Kind = IsWebAddress(text) ? 2 : 1;
         }
 
         private static bool IsWebAddress(string text)
@@ -44,6 +72,9 @@ namespace ClipboardShelf
     internal sealed class HistoryStore
     {
         private const int ClipFormat = 0x31504353; // SCP1
+        private const int MediaFormat = 0x31524D53; // SMR1; legacy versions only enumerate *.clip.
+        internal const int MaxImageBytes = 20 * 1024 * 1024;
+        internal const long MaxPixels = 40000000;
         private const int PreferencesFormat = 0x31534350; // PCS1
         private const int DigestSize = 32;
         private readonly string directory;
@@ -51,6 +82,8 @@ namespace ClipboardShelf
         private readonly Func<DateTime> utcNow;
         private readonly Dictionary<Guid, Clip> byId = new Dictionary<Guid, Clip>();
         private readonly Dictionary<string, Clip> byText = new Dictionary<string, Clip>(StringComparer.Ordinal);
+        private readonly Dictionary<string, Clip> byImage = new Dictionary<string, Clip>(StringComparer.Ordinal);
+        private readonly Dictionary<string, Clip> byFiles = new Dictionary<string, Clip>(StringComparer.Ordinal);
         private readonly SortedSet<Clip> newestFirst = new SortedSet<Clip>(new RecentFirstComparer());
 
         public int RetentionDays { get; private set; }
@@ -85,6 +118,43 @@ namespace ClipboardShelf
                 if (byText.ContainsKey(clip.Text) || byId.ContainsKey(id)) throw Damaged(path);
                 Index(clip);
             }
+            foreach (string path in Directory.EnumerateFiles(this.directory, "*.media"))
+            {
+                Guid id;
+                if (!Guid.TryParseExact(Path.GetFileNameWithoutExtension(path), "N", out id)) throw Damaged(path);
+                Clip clip = ReadFile(path, MediaFormat, delegate(BinaryReader reader)
+                {
+                    int kind = reader.ReadByte();
+                    long ticks = reader.ReadInt64();
+                    if (ticks < 0 || ticks > DateTime.MaxValue.Ticks) throw Damaged(path);
+                    DateTime date = new DateTime(ticks, DateTimeKind.Utc);
+                    bool favorite = reader.ReadBoolean();
+                    string name = ReadText(reader);
+                    if (kind == 3)
+                    {
+                        int w = reader.ReadInt32(), h = reader.ReadInt32(), size = reader.ReadInt32();
+                        string digest = ReadText(reader);
+                        if (!ValidSize(w,h) || size <= 0 || size > MaxImageBytes || digest.Length != 64) throw Damaged(path);
+                        return Clip.ImageItem(id, date, favorite, name, w, h, size, digest);
+                    }
+                    int count = reader.ReadInt32();
+                    if (kind != 4 || count <= 0 || count > (reader.BaseStream.Length - reader.BaseStream.Position) / 6)
+                        throw Damaged(path);
+                    var files = new string[count];
+                    for (int k = 0; k < count; k++) files[k] = ReadText(reader);
+                    if (!AbsolutePaths(files)) throw Damaged(path);
+                    return Clip.FileItem(id, date, favorite, name, files);
+                });
+                if (byId.ContainsKey(id) || Collection(clip).ContainsKey(Key(clip))) throw Damaged(path);
+                Index(clip);
+            }
+            // A crash after writing the blob or after deleting its metadata can leave only this payload.
+            foreach (string path in Directory.EnumerateFiles(this.directory, "*.clipimage"))
+            {
+                Guid id;
+                if (Guid.TryParseExact(Path.GetFileNameWithoutExtension(path), "N", out id) && !byId.ContainsKey(id))
+                    File.Delete(path);
+            }
             // A process can terminate between flushing a pending file and replacing its target.
             // Only fully committed files above are authoritative.
             foreach (string path in Directory.EnumerateFiles(this.directory, "pending-*.tmp"))
@@ -106,6 +176,117 @@ namespace ClipboardShelf
                           old != null && old.Favorite, old == null ? "" : old.Name), old);
         }
 
+        internal static bool ValidSize(int width, int height)
+        {
+            return width > 0 && height > 0 && (long)width * height <= MaxPixels;
+        }
+
+        internal static bool PngSize(byte[] png, out int width, out int height)
+        {
+            width = height = 0;
+            byte[] signature = { 137,80,78,71,13,10,26,10,0,0,0,13,73,72,68,82 };
+            if (png == null || png.Length < 33 || png.Length > MaxImageBytes) return false;
+            for (int i = 0; i < signature.Length; i++) if (png[i] != signature[i]) return false;
+            width = (png[16] << 24) | (png[17] << 16) | (png[18] << 8) | png[19];
+            height = (png[20] << 24) | (png[21] << 16) | (png[22] << 8) | png[23];
+            return ValidSize(width,height);
+        }
+
+        internal static bool AbsolutePaths(string[] paths)
+        {
+            if (paths == null || paths.Length == 0) return false;
+            foreach (string value in paths)
+            {
+                if (String.IsNullOrWhiteSpace(value) || value.IndexOf('\0') >= 0) return false;
+                string path = value;
+                if (path.StartsWith(@"\\?\UNC\",StringComparison.OrdinalIgnoreCase)) path = @"\\" + path.Substring(8);
+                else if (path.StartsWith(@"\\?\",StringComparison.Ordinal)) path = path.Substring(4);
+                bool drive = path.Length >= 3 && ((path[0] >= 'A' && path[0] <= 'Z') || (path[0] >= 'a' && path[0] <= 'z'))
+                    && path[1] == ':' && (path[2] == '\\' || path[2] == '/');
+                int share = path.StartsWith(@"\\",StringComparison.Ordinal) ? path.IndexOf('\\',2) : -1;
+                bool unc = share > 2 && share < path.Length - 1 && path[share+1] != '\\'
+                    && path.Substring(2,share-2) != "." && path.Substring(2,share-2) != "..";
+                if (!drive && !unc) return false;
+            }
+            return true;
+        }
+
+        private static string Digest(byte[] value)
+        {
+            using (var sha = SHA256.Create()) return BitConverter.ToString(sha.ComputeHash(value)).Replace("-", "");
+        }
+
+        public byte[] ReadImage(Clip clip)
+        {
+            if (clip == null || clip.Kind != 3) throw new InvalidOperationException("该记录没有图片。");
+            string path = ImagePath(clip.Id);
+            using (var stream = File.OpenRead(path))
+            {
+                if (stream.Length != clip.ImageByteCount || stream.Length > MaxImageBytes) throw Damaged(path);
+                using (var reader = new BinaryReader(stream))
+                {
+                    byte[] bytes = reader.ReadBytes(clip.ImageByteCount);
+                    if (bytes.Length != clip.ImageByteCount || Digest(bytes) != clip.ImageHash) throw Damaged(path);
+                    return bytes;
+                }
+            }
+        }
+
+        public void AddImage(byte[] png)
+        {
+            int w, h;
+            if (!PngSize(png,out w,out h)) throw new InvalidDataException("图片超过大小限制或不是有效的 PNG。");
+            string digest = Digest(png);
+            Clip old;
+            if (byImage.TryGetValue(digest, out old))
+            {
+                // Leave an existing, intact payload in place when recopying or renaming.
+                string existing = ImagePath(old.Id);
+                if (!IntactImage(existing,png.Length,digest)) WriteImage(existing,png);
+                Save(old.With(old.Id,utcNow(),old.Favorite,old.Name),old);
+                return;
+            }
+            using (var stream = new MemoryStream(png,false))
+            using (var image = Image.FromStream(stream,false,true))
+                if (image.RawFormat.Guid != ImageFormat.Png.Guid || image.Width != w || image.Height != h)
+                    throw new InvalidDataException("图片格式不正确。");
+            Clip clip = Clip.ImageItem(Guid.NewGuid(),utcNow(),false,"",w,h,png.Length,digest);
+            string path = ImagePath(clip.Id);
+            WriteImage(path,png);
+            try { Save(clip,null); }
+            catch { File.Delete(path); throw; }
+        }
+
+        private static bool IntactImage(string path, int size, string digest)
+        {
+            if (!File.Exists(path)) return false;
+            using (var input = File.OpenRead(path))
+            using (var sha = SHA256.Create())
+                return input.Length == size && BitConverter.ToString(sha.ComputeHash(input)).Replace("-","") == digest;
+        }
+
+        private void WriteImage(string path, byte[] bytes)
+        {
+            string temp = Path.Combine(directory,"pending-" + Guid.NewGuid().ToString("N") + ".tmp");
+            try
+            {
+                using (var stream = new FileStream(temp,FileMode.CreateNew,FileAccess.Write,FileShare.None))
+                { stream.Write(bytes,0,bytes.Length); stream.Flush(true); }
+                if (File.Exists(path)) File.Replace(temp,path,null);
+                else File.Move(temp,path);
+            }
+            finally { if (File.Exists(temp)) File.Delete(temp); }
+        }
+
+        public void AddFiles(string[] paths)
+        {
+            if (!AbsolutePaths(paths)) throw new InvalidDataException("文件记录必须包含完整路径。");
+            Clip old;
+            if (byFiles.TryGetValue(String.Join("\0", paths),out old))
+                Save(old.With(old.Id,utcNow(),old.Favorite,old.Name),old);
+            else Save(Clip.FileItem(Guid.NewGuid(),utcNow(),false,"",paths),null);
+        }
+
         public void SetFavorite(Guid id, bool favorite, string name)
         {
             Clip old;
@@ -113,7 +294,7 @@ namespace ClipboardShelf
             name = favorite ? (name ?? "").Trim() : "";
             if (!favorite && old.CopiedUtc < Cutoff()) { Delete(id); return; }
             if (old.Favorite == favorite && old.Name == name) return;
-            Save(new Clip(id, old.Text, old.CopiedUtc, favorite, name), old);
+            Save(old.With(id, old.CopiedUtc, favorite, name), old);
         }
 
         public void SetRetentionDays(int days)
@@ -131,8 +312,9 @@ namespace ClipboardShelf
         {
             Clip clip;
             if (!byId.TryGetValue(id, out clip)) return;
-            File.Delete(ClipPath(id));
+            File.Delete(ClipPath(clip));
             Unindex(clip);
+            if (clip.Kind == 3) File.Delete(ImagePath(id));
         }
 
         public void Prune()
@@ -159,7 +341,7 @@ namespace ClipboardShelf
             {
                 if (clip.CopiedUtc < from) break;
                 if (clip.CopiedUtc >= until || (!clip.Favorite && (favoritesOnly || clip.CopiedUtc < cutoff))) continue;
-                if ((kind == 1 && clip.IsLink) || (kind == 2 && !clip.IsLink)) continue;
+                if (kind != 0 && clip.Kind != kind) continue;
                 if (!search.Matches(clip.Text, clip.Name)) continue;
                 (clip.Favorite ? favorites : ordinary).Add(clip);
             }
@@ -168,7 +350,14 @@ namespace ClipboardShelf
         }
 
         private DateTime Cutoff() { return utcNow().AddDays(-RetentionDays); }
-        private string ClipPath(Guid id) { return Path.Combine(directory, id.ToString("N") + ".clip"); }
+        private string ClipPath(Clip clip) { return Path.Combine(directory,clip.Id.ToString("N") + (clip.Kind < 3 ? ".clip" : ".media")); }
+        private string ImagePath(Guid id) { return Path.Combine(directory,id.ToString("N") + ".clipimage"); }
+
+        private Dictionary<string, Clip> Collection(Clip clip) { return clip.Kind == 3 ? byImage : clip.Kind == 4 ? byFiles : byText; }
+        private static string Key(Clip clip)
+        {
+            return clip.Kind == 3 ? clip.ImageHash : clip.Kind == 4 ? String.Join("\0",clip.FilePaths) : clip.Text;
+        }
 
         private sealed class RecentFirstComparer : IComparer<Clip>
         {
@@ -182,25 +371,37 @@ namespace ClipboardShelf
         private void Index(Clip clip)
         {
             byId.Add(clip.Id, clip);
-            byText.Add(clip.Text, clip);
+            Collection(clip).Add(Key(clip), clip);
             newestFirst.Add(clip);
         }
 
         private void Unindex(Clip clip)
         {
             byId.Remove(clip.Id);
-            byText.Remove(clip.Text);
+            Collection(clip).Remove(Key(clip));
             newestFirst.Remove(clip);
         }
 
         private void Save(Clip clip, Clip old)
         {
-            WriteFile(ClipPath(clip.Id), ClipFormat, delegate(BinaryWriter writer)
+            WriteFile(ClipPath(clip), clip.Kind < 3 ? ClipFormat : MediaFormat, delegate(BinaryWriter writer)
             {
+                if (clip.Kind >= 3) writer.Write((byte)clip.Kind);
                 writer.Write(clip.CopiedUtc.Ticks);
                 writer.Write(clip.Favorite);
                 WriteText(writer, clip.Name);
-                WriteText(writer, clip.Text);
+                if (clip.Kind == 3)
+                {
+                    writer.Write(clip.ImageWidth); writer.Write(clip.ImageHeight); writer.Write(clip.ImageByteCount);
+                    WriteText(writer,clip.ImageHash);
+                }
+                else if (clip.Kind == 4)
+                {
+                    var paths = clip.FilePaths;
+                    writer.Write(paths.Length);
+                    foreach (string path in paths) WriteText(writer,path);
+                }
+                else WriteText(writer, clip.Text);
             });
             if (old != null) Unindex(old);
             Index(clip);
