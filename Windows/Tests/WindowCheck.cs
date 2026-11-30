@@ -1,6 +1,8 @@
 using System;
 using System.IO;
 using System.Drawing;
+using System.Diagnostics;
+using System.Linq;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
@@ -246,6 +248,7 @@ namespace ClipboardShelf
                         button.PerformClick();
                         Check(takes == 8 && !panel.Visible && copied.FileCount == 2, "copy button takes native file group");
                     }
+                    CheckThumbnails(Path.Combine(temp, "inline-thumbnails"));
                     Console.WriteLine("WindowCheck passed.");
                     return 0;
                 }
@@ -255,6 +258,149 @@ namespace ClipboardShelf
                     return 1;
                 }
                 finally { if (Directory.Exists(temp)) Directory.Delete(temp, true); }
+            }
+        }
+
+        private static void CheckThumbnails(string directory)
+        {
+            stage = "测试缩略图的透明度与尺寸";
+            Color rose = Color.FromArgb(218, 26, 161), blue = Color.FromArgb(20, 165, 238);
+            byte[] landscape = SamplePng(240, 80, rose), portrait = SamplePng(80, 240, blue);
+            using (Bitmap scaled = ImageThumbnails.Render(landscape, 36))
+            {
+                Check(scaled.Size == new Size(36, 12), "thumbnail fits bounds and preserves 3:1 aspect ratio");
+                int y = scaled.Height / 2;
+                Check(scaled.GetPixel(4, y).A == 0 && Math.Abs(scaled.GetPixel(13, y).A - 96) <= 3 &&
+                    scaled.GetPixel(29, y).A == 255, "transparent, translucent and opaque regions survive resizing");
+            }
+
+            var store = new HistoryStore(directory);
+            store.AddImage(landscape);
+            store.AddImage(portrait);
+            var images = store.Search("", null, null, false, 3);
+            Clip wide = images.Find(c => c.ImageWidth == 240), tall = images.Find(c => c.ImageWidth == 80);
+            store.SetFavorite(wide.Id, true, "横向合成样张");
+            store.SetFavorite(tall.Id, true, "纵向合成样张");
+            Clip taken = null;
+            using (var panel = new HistoryWindow(store, delegate(Clip c) { taken = c; }, delegate { }))
+            {
+                panel.ShowHistory();
+                var list = Find<ListView>(panel, c => true);
+                var search = Find<TextBox>(panel, c => c.AccessibleName == "搜索内容或收藏名称");
+                var kind = Find<ComboBox>(panel, c => c.AccessibleName == "内容类型");
+                kind.SelectedItem = "图片";
+                search.Text = "横向";
+                const BindingFlags flags = BindingFlags.NonPublic | BindingFlags.Instance;
+                var cache = (ImageThumbnails)typeof(HistoryWindow).GetField("thumbnails", flags).GetValue(panel);
+                int edge = (int)typeof(HistoryWindow).GetMethod("ThumbnailEdge", flags).Invoke(panel, null);
+                stage = "测试可见行加载实际图片";
+                WaitUntil(delegate
+                {
+                    Bitmap image;
+                    return cache.TryGet(wide, edge, out image) && image != null;
+                }, "visible landscape loads from the real background queue");
+                Check(list.VirtualListSize == 1 && list.Items[0].Text.Contains("横向合成样张") &&
+                    list.Items[0].Text.Contains("收藏") && list.Items[0].Text.Contains("240 × 80"),
+                    "thumbnail retains favorite alias, type metadata and original dimensions");
+                Check(RowHasColor(list, rose), "visible owner-drawn row includes the landscape pixels");
+
+                stage = "测试快速切换时的缩略图身份";
+                search.Text = "纵向";
+                search.Text = "横向";
+                search.Text = "纵向";
+                Check(list.VirtualListSize == 1 && !RowHasColor(list, rose), "virtual row zero never reuses the old picture");
+                WaitUntil(delegate
+                {
+                    Bitmap image;
+                    return cache.TryGet(tall, edge, out image) && image != null;
+                }, "filtered portrait becomes ready");
+                Check(list.Items[0].Text.Contains("纵向合成样张") && RowHasColor(list, blue) && !RowHasColor(list, rose),
+                    "rebound row draws the matching portrait");
+
+                stage = "测试缩略图失败后预览与复制原图";
+                Color amber = Color.FromArgb(229, 103, 17);
+                byte[] recoverable = SamplePng(180, 90, amber);
+                store.AddImage(recoverable);
+                Clip locked = store.Search("180", null, null, false, 3)[0];
+                store.SetFavorite(locked.Id, true, "回退合成样张");
+                // Simulate a temporary read error only on this test's payload. Release it before trying full preview.
+                string payload = Path.Combine(directory, locked.Id.ToString("N") + ".clipimage");
+                using (File.Open(payload, FileMode.Open, FileAccess.Read, FileShare.None))
+                {
+                    search.Text = "回退";
+                    WaitUntil(delegate
+                    {
+                        Bitmap image;
+                        return cache.TryGet(locked, edge, out image) && image == null;
+                    }, "failed thumbnail load reaches its fallback state");
+                    Check(list.Items[0].Text.Contains("180 × 90") && !RowHasColor(list, amber) && !RowHasColor(list, blue),
+                        "failure preserves the row label and does not draw another image");
+                }
+                InspectPreview(list, "图片预览", delegate(Form dialog)
+                {
+                    var picture = Find<PictureBox>(dialog, c => c.AccessibleName == "剪贴板图片");
+                    Check(picture.Image.Size == new Size(180, 90), "Space reads the original even after thumbnail failure");
+                }, Keys.Escape);
+                Check(taken == null && list.Focused, "preview leaves selection and clipboard action untouched");
+                Key(list, Keys.Enter);
+                Check(taken != null && taken.Id == locked.Id && !panel.Visible &&
+                    store.ReadImage(taken).SequenceEqual(recoverable),
+                    "copy selection still provides the byte-identical original");
+            }
+        }
+
+        private static byte[] SamplePng(int width, int height, Color ink)
+        {
+            using (var source = new Bitmap(width, height))
+            using (var data = new MemoryStream())
+            {
+                using (Graphics graphics = Graphics.FromImage(source))
+                using (var translucent = new SolidBrush(Color.FromArgb(96, ink)))
+                using (var opaque = new SolidBrush(ink))
+                {
+                    graphics.Clear(Color.Transparent);
+                    graphics.FillRectangle(translucent, width / 4, 0, width / 4, height);
+                    graphics.FillRectangle(opaque, width / 2, 0, width / 2, height);
+                }
+                source.Save(data, System.Drawing.Imaging.ImageFormat.Png);
+                return data.ToArray();
+            }
+        }
+
+        private static void WaitUntil(Func<bool> ready, string message)
+        {
+            var clock = Stopwatch.StartNew();
+            while (clock.ElapsedMilliseconds < 6000)
+            {
+                Application.DoEvents();
+                if (ready()) return;
+                System.Threading.Thread.Sleep(10);
+            }
+            throw new InvalidOperationException(message);
+        }
+
+        // Exercise the native list's real owner-draw handler, without sampling the screen.
+        private static bool RowHasColor(ListView list, Color color)
+        {
+            ListViewItem item = list.Items[0];
+            var bounds = new Rectangle(Point.Empty, list.GetItemRect(0).Size);
+            using (var surface = new Bitmap(bounds.Width, bounds.Height))
+            {
+                using (Graphics graphics = Graphics.FromImage(surface))
+                {
+                    var args = new DrawListViewSubItemEventArgs(graphics, bounds, item, item.SubItems[0],
+                        0, 0, list.Columns[0], ListViewItemStates.Selected);
+                    typeof(ListView).GetMethod("OnDrawSubItem", BindingFlags.NonPublic | BindingFlags.Instance)
+                        .Invoke(list, new object[] { args });
+                }
+                for (int y = 1; y < bounds.Height; y += 2)
+                    for (int x = 1; x < bounds.Width; x += 2)
+                    {
+                        Color pixel = surface.GetPixel(x, y);
+                        if (Math.Abs(pixel.R - color.R) < 6 && Math.Abs(pixel.G - color.G) < 6 &&
+                            Math.Abs(pixel.B - color.B) < 6) return true;
+                    }
+                return false;
             }
         }
 
