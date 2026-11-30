@@ -1,5 +1,25 @@
 import AppKit
 
+final class HistoryWindow: NSPanel {
+    var pickResult: ((Int) -> Void)?
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if handleResultShortcut(event, foreground: NSApp.isActive && isKeyWindow, responder: firstResponder) { return true }
+        return super.performKeyEquivalent(with: event)
+    }
+
+    func handleResultShortcut(_ event: NSEvent, foreground: Bool, responder: NSResponder?) -> Bool {
+        let modifiers = event.modifierFlags.intersection([.command, .option, .control, .shift, .function])
+        guard event.type == .keyDown, modifiers == .command, foreground, attachedSheet == nil,
+              event.window == nil || event.window === self,
+              (responder as? NSTextView)?.hasMarkedText() != true,
+              let key = event.charactersIgnoringModifiers, key.count == 1, "123456789".contains(key),
+              let number = Int(key) else { return false }
+        if !event.isARepeat { pickResult?(number - 1) }
+        return true
+    }
+}
+
 private final class HistoryTableView: NSTableView {
     var acceptSelection: (() -> Void)?
     var closePanel: (() -> Void)?
@@ -59,11 +79,15 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
     private let getDays: () -> Int
     private let setDays: (Int) throws -> Void
 
-    private let window = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 690, height: 540),
+    private let window = HistoryWindow(contentRect: NSRect(x: 0, y: 0, width: 700, height: 610),
                                  styleMask: [.titled, .closable, .resizable],
                                  backing: .buffered, defer: false)
     private let query = NSSearchField()
     private let table = HistoryTableView()
+    private let settingsSheet = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 464, height: 340),
+                                        styleMask: [.titled], backing: .buffered, defer: false)
+    private let settingsMessage = NSTextField(wrappingLabelWithString: "")
+    private var rowTerms = SearchTerms("")
     private let daysField = NSTextField()
     private let more = NSButton(title: "显示更多", target: nil, action: nil)
     private let remove = NSButton(title: "删除所选", target: nil, action: nil)
@@ -130,13 +154,14 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
 
     // A failed paste must never bring this panel back over the original input field.
     func showPasteHint(_ message: String) {
-        if isVisible { autoPasteHelp.stringValue = message }
+        if settingsSheet.sheetParent != nil { settingsNote(message) }
+        else if isVisible { note(message) }
         else { nextPasteHint = message }
     }
 
     private var chooseHint: String {
-        autoPaste.state == .on ? "↑↓ 选择，回车粘贴到原输入框。Tab 进入列表，空格预览。"
-                               : "↑↓ 选择，回车复制。Tab 进入列表，空格预览。"
+        let use = autoPaste.state == .on ? "粘贴" : "复制"
+        return "↑↓ 选择   ↩ \(use)   列表中按空格预览"
     }
 
     private func syncAutoPasteSetting() {
@@ -168,11 +193,10 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
         }
         if let currentShortcut { shortcutLabel.stringValue = currentShortcut() }
         syncAutoPasteSetting()
-        autoPasteHelp.stringValue = nextPasteHint ?? pasteExplanation
-        nextPasteHint = nil
         query.stringValue = ""
         daysField.stringValue = String(getDays())
         load(limit: pageSize, preservingID: nil)
+        if let hint = nextPasteHint { note(hint); nextPasteHint = nil }
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
         window.makeFirstResponder(query)
@@ -180,6 +204,8 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
 
     func dismiss() {
         finishRecording()
+        if let nested = settingsSheet.attachedSheet { settingsSheet.endSheet(nested, returnCode: .cancel) }
+        if settingsSheet.sheetParent === window { window.endSheet(settingsSheet) }
         preview.dismiss()
         window.orderOut(nil)
     }
@@ -192,7 +218,14 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
     private func buildWindow() {
         window.title = "拾贴"
         window.isReleasedWhenClosed = false
-        window.minSize = NSSize(width: 575, height: 445)
+        window.minSize = NSSize(width: 540, height: 384)
+        window.backgroundColor = ShelfPalette.paper
+        window.pickResult = { [weak self] row in
+            guard let self, self.clips.indices.contains(row) else { return }
+            self.table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
+            self.table.scrollRowToVisible(row)
+            self.acceptSelected()
+        }
         NotificationCenter.default.addObserver(self, selector: #selector(recordingFocusLost(_:)),
                                                name: NSWindow.willCloseNotification, object: window)
         NotificationCenter.default.addObserver(self, selector: #selector(recordingFocusLost(_:)),
@@ -211,11 +244,18 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
         let scroll = NSScrollView()
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
-        scroll.borderType = .bezelBorder
+        scroll.borderType = .noBorder
+        scroll.backgroundColor = ShelfPalette.list
+        scroll.wantsLayer = true
+        scroll.layer?.cornerRadius = 10
+        scroll.layer?.masksToBounds = true
         table.delegate = self
         table.dataSource = self
-        table.usesAlternatingRowBackgroundColors = true
-        table.rowHeight = 30
+        table.backgroundColor = ShelfPalette.list
+        table.headerView = nil
+        table.intercellSpacing = .zero
+        table.style = .plain
+        table.rowHeight = 48
         table.columnAutoresizingStyle = .firstColumnOnlyAutoresizingStyle
         table.allowsColumnReordering = false
         table.allowsEmptySelection = true
@@ -226,14 +266,9 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
         table.closePanel = { [weak self] in self?.dismiss() }
         let content = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("content"))
         content.title = "内容"
-        content.width = 408
-        content.minWidth = 160
-        let time = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("time"))
-        time.title = "复制时间"
-        time.width = 155
-        time.minWidth = 96
+        content.width = 650
+        content.resizingMask = .autoresizingMask
         table.addTableColumn(content)
-        table.addTableColumn(time)
         table.setAccessibilityLabel("剪贴板历史记录")
         scroll.documentView = table
 
@@ -251,69 +286,134 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
         previewButton.target = self
         previewButton.action = #selector(previewSelected)
         previewButton.toolTip = "预览完整内容（列表中按空格）"
-        let items = NSStackView(views: [more, NSView(), favoriteButton, rename, previewButton, remove, copyButton])
-        items.spacing = 8
-
-        let retention = NSTextField(labelWithString: "历史保留")
-        daysField.alignment = .center
-        daysField.setAccessibilityLabel("历史保留天数")
-        daysField.target = self
-        daysField.action = #selector(applyDays)
-        daysField.widthAnchor.constraint(equalToConstant: 64).isActive = true
-        let apply = NSButton(title: "应用", target: self, action: #selector(applyDays))
-        let settings = NSStackView(views: [retention, daysField, NSTextField(labelWithString: "天"), apply, NSView()])
-        settings.spacing = 6
-
-        let editShortcut = NSButton(title: "更改快捷键", target: self, action: #selector(beginRecording))
-        let resetShortcut = NSButton(title: "恢复默认", target: self, action: #selector(restoreShortcut))
-        resetShortcut.toolTip = "恢复默认快捷键 " + ShortcutChord.standard.label
-        shortcutRow.spacing = 8
-        shortcutLabel.font = .monospacedSystemFont(ofSize: NSFont.systemFontSize, weight: .medium)
-        for view in [NSTextField(labelWithString: "全局快捷键"), shortcutLabel, editShortcut, resetShortcut, NSView()] {
-            shortcutRow.addArrangedSubview(view)
+        for (button, title, symbol) in [(favoriteButton, "收藏", "star"), (rename, "命名收藏", "pencil"),
+                                        (remove, "删除所选", "trash")] {
+            button.title = ""
+            button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+            button.imagePosition = .imageOnly
+            button.bezelStyle = .accessoryBarAction
+            button.setAccessibilityLabel(title)
+            button.toolTip = title
         }
-        shortcutRow.isHidden = true
-
-        autoPaste.target = self
-        autoPaste.action = #selector(autoPasteChanged)
-        autoPaste.toolTip = "回车、双击或点击「粘贴所选」时生效"
-        autoPaste.setAccessibilityHelp(pasteExplanation)
-        autoPasteHelp.font = .preferredFont(forTextStyle: .footnote)
-        autoPasteHelp.textColor = .secondaryLabelColor
-        autoPasteHelp.stringValue = pasteExplanation
-        autoPasteRow.orientation = .vertical
-        autoPasteRow.alignment = .leading
-        autoPasteRow.spacing = 2
-        autoPasteRow.addArrangedSubview(autoPaste)
-        autoPasteRow.addArrangedSubview(autoPasteHelp)
-        autoPasteHelp.widthAnchor.constraint(equalTo: autoPasteRow.widthAnchor).isActive = true
-        autoPasteRow.isHidden = true
-
+        previewButton.bezelStyle = .rounded
+        copyButton.bezelStyle = .rounded
+        copyButton.contentTintColor = ShelfPalette.jade
+        let items = NSStackView(views: [favoriteButton, rename, remove, more, NSView(), previewButton, copyButton])
+        items.spacing = 8
+        let preferences = NSButton(image: NSImage(systemSymbolName: "gearshape", accessibilityDescription: nil)!,
+                                   target: self, action: #selector(showSettings))
+        preferences.identifier = .init("settings")
+        preferences.bezelStyle = .accessoryBarAction
+        preferences.setAccessibilityLabel("设置")
+        preferences.toolTip = "设置"
+        let searchRow = NSStackView(views: [query, preferences])
+        query.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        query.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        searchRow.spacing = 10
         status.font = .preferredFont(forTextStyle: .footnote)
         status.textColor = .secondaryLabelColor
         status.lineBreakMode = .byTruncatingTail
         status.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-        let root = NSView()
+        let root = ShelfPaperView()
         window.contentView = root
-        let filters = buildFilters()
-        let rows: [NSView] = [query, filters, customDates, scroll, items, settings, shortcutRow, autoPasteRow, status]
+        let rows: [NSView] = [searchRow, buildFilters(), customDates, scroll, items, status]
         let stack = NSStackView(views: rows)
         stack.orientation = .vertical
         stack.alignment = .leading
-        stack.spacing = 10
+        stack.spacing = 8
         stack.translatesAutoresizingMaskIntoConstraints = false
         root.addSubview(stack)
         NSLayoutConstraint.activate([
             stack.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 16),
             stack.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -16),
-            stack.topAnchor.constraint(equalTo: root.topAnchor, constant: 14),
-            stack.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -14)
+            stack.topAnchor.constraint(equalTo: root.topAnchor, constant: 12),
+            stack.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -12)
         ])
-        for view in rows {
-            view.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
-        }
+        for view in rows { view.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true }
         scroll.setContentHuggingPriority(.defaultLow, for: .vertical)
+        buildSettings()
+    }
+
+    private func buildSettings() {
+        settingsSheet.title = "拾贴设置"
+        settingsSheet.isReleasedWhenClosed = false
+        settingsSheet.backgroundColor = ShelfPalette.paper
+        daysField.alignment = .center
+        daysField.setAccessibilityLabel("历史保留天数")
+        daysField.target = self
+        daysField.action = #selector(applyDays)
+        daysField.widthAnchor.constraint(equalToConstant: 60).isActive = true
+        let apply = NSButton(title: "应用", target: self, action: #selector(applyDays))
+        let retention = NSStackView(views: [daysField, NSTextField(labelWithString: "天"), apply])
+
+        let edit = NSButton(title: "更改快捷键", target: self, action: #selector(beginRecording))
+        let reset = NSButton(title: "恢复默认", target: self, action: #selector(restoreShortcut))
+        reset.toolTip = "恢复默认快捷键 " + ShortcutChord.standard.label
+        shortcutLabel.font = .monospacedSystemFont(ofSize: NSFont.systemFontSize, weight: .medium)
+        let shortcuts = NSStackView(views: [shortcutLabel, edit, reset])
+        autoPaste.target = self
+        autoPaste.action = #selector(autoPasteChanged)
+        autoPaste.setAccessibilityHelp(pasteExplanation)
+        autoPasteHelp.font = .preferredFont(forTextStyle: .footnote)
+        autoPasteHelp.textColor = .secondaryLabelColor
+        autoPasteHelp.stringValue = pasteExplanation
+        autoPasteHelp.preferredMaxLayoutWidth = 408
+
+        func section(_ title: String, in group: NSStackView, views: [NSView]) {
+            let label = NSTextField(labelWithString: title)
+            label.font = .systemFont(ofSize: 13, weight: .semibold)
+            group.orientation = .vertical
+            group.alignment = .leading
+            group.spacing = 6
+            ([label] + views).forEach(group.addArrangedSubview)
+        }
+        let history = NSStackView()
+        section("普通记录保留时间", in: history, views: [retention])
+        section("打开拾贴", in: shortcutRow, views: [shortcuts])
+        section("取用记录", in: autoPasteRow, views: [autoPaste, autoPasteHelp])
+        autoPasteRow.isHidden = true
+        shortcutRow.isHidden = true
+        let done = NSButton(title: "完成", target: self, action: #selector(closeSettings))
+        done.keyEquivalent = "\u{1b}"
+        let bottom = NSStackView(views: [settingsMessage, NSView(), done])
+        settingsMessage.font = .preferredFont(forTextStyle: .footnote)
+        settingsMessage.textColor = .secondaryLabelColor
+        settingsMessage.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let stack = NSStackView(views: [history, shortcutRow, autoPasteRow, NSView(), bottom])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 15
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        let root = ShelfPaperView()
+        settingsSheet.contentView = root
+        root.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: root.topAnchor, constant: 20),
+            stack.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 22),
+            stack.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -22),
+            stack.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -16),
+            bottom.widthAnchor.constraint(equalTo: stack.widthAnchor)
+        ])
+    }
+
+    @objc private func showSettings() {
+        guard window.attachedSheet == nil else { return }
+        daysField.stringValue = String(getDays())
+        if let currentShortcut { shortcutLabel.stringValue = currentShortcut() }
+        syncAutoPasteSetting()
+        settingsNote("")
+        window.beginSheet(settingsSheet) { [weak self] _ in
+            guard let self, self.window.isVisible else { return }
+            self.window.makeFirstResponder(self.query)
+        }
+    }
+
+    @objc private func closeSettings() { window.endSheet(settingsSheet) }
+
+    private func settingsNote(_ text: String, error: Bool = false) {
+        settingsMessage.stringValue = text
+        settingsMessage.textColor = error ? .systemRed : .secondaryLabelColor
     }
 
     private func buildFilters() -> NSStackView {
@@ -379,7 +479,7 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
     }
 
     @objc private func beginRecording() {
-        guard recordingAlert == nil, window.attachedSheet == nil, changeShortcut != nil else { return }
+        guard recordingAlert == nil, settingsSheet.attachedSheet == nil, changeShortcut != nil else { return }
         let alert = NSAlert()
         alert.messageText = "按下新的全局快捷键"
         alert.informativeText = "按住 ⌘、⌃ 或 ⌥，再按另一个键。可叠加 ⇧。按 Esc 取消。若其他应用先响应，请换一组键。"
@@ -390,7 +490,7 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
         recordingMessage.frame = NSRect(x: 0, y: 0, width: 300, height: 46)
         alert.accessoryView = recordingMessage
         recordingAlert = alert
-        alert.beginSheetModal(for: window) { [weak self, weak alert] _ in
+        alert.beginSheetModal(for: settingsSheet) { [weak self, weak alert] _ in
             guard let self, let alert, self.recordingAlert === alert else { return }
             self.clearRecording()
         }
@@ -436,19 +536,19 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
     private func finishRecording() {
         guard let sheet = recordingAlert?.window else { return }
         clearRecording()
-        if sheet.sheetParent === window { window.endSheet(sheet) }
+        if let parent = sheet.sheetParent { parent.endSheet(sheet) }
     }
 
     @objc private func restoreShortcut() {
         do { try applyShortcut(.standard) }
-        catch { note(error.localizedDescription, error: true) }
+        catch { settingsNote(error.localizedDescription, error: true) }
     }
 
     private func applyShortcut(_ chord: ShortcutChord) throws {
         guard let changeShortcut else { return }
         try changeShortcut(chord)
         shortcutLabel.stringValue = currentShortcut?() ?? chord.label
-        note("全局快捷键已设为 " + shortcutLabel.stringValue)
+        settingsNote("全局快捷键已设为 " + shortcutLabel.stringValue)
     }
 
     deinit {
@@ -466,7 +566,12 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
         copyButton.isEnabled = selected != nil
         previewButton.isEnabled = selected != nil
         favoriteButton.isEnabled = selected != nil
-        favoriteButton.title = selected?.isFavorite == true ? "取消收藏" : "收藏"
+        let favorite = selected?.isFavorite == true
+        let actionTitle = favorite ? "取消收藏" : "收藏"
+        favoriteButton.image = NSImage(systemSymbolName: favorite ? "star.fill" : "star", accessibilityDescription: nil)
+        favoriteButton.contentTintColor = favorite ? ShelfPalette.jade : nil
+        favoriteButton.toolTip = actionTitle
+        favoriteButton.setAccessibilityLabel(actionTitle)
         rename.isEnabled = selected?.isFavorite == true
     }
 
@@ -482,6 +587,7 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
             let previousRow = table.selectedRow
             let results = try search(query.stringValue, filter, limit + 1, 0)
             clips = Array(results.prefix(limit))
+            rowTerms = SearchTerms(query.stringValue)
             canLoadMore = results.count > limit
             let row = preservingID.flatMap { id in clips.firstIndex { $0.id == id } }
                 ?? (preservingID == nil ? 0 : min(max(0, previousRow), clips.count - 1))
@@ -507,7 +613,7 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
             table.reloadData()
             note("读取历史失败：" + error.localizedDescription, error: true)
         }
-        more.isEnabled = canLoadMore
+        more.isHidden = !canLoadMore
         updateSelectionButtons()
     }
 
@@ -583,8 +689,8 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
     @objc private func applyDays() {
         let value = daysField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let days = Int(value), (1...3650).contains(days) else {
-            note("请输入 1 至 3650 之间的整数天数。", error: true)
-            window.makeFirstResponder(daysField)
+            settingsNote("请输入 1 至 3650 之间的整数天数。", error: true)
+            settingsSheet.makeFirstResponder(daysField)
             return
         }
         if days < getDays() {
@@ -593,7 +699,7 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
             warning.informativeText = "早于保留期限的未收藏记录会被清除，无法恢复。收藏会继续保留。"
             warning.addButton(withTitle: "取消")
             warning.addButton(withTitle: "缩短保留期")
-            warning.beginSheetModal(for: window) { [weak self] choice in
+            warning.beginSheetModal(for: settingsSheet) { [weak self] choice in
                 guard let self else { return }
                 if choice == .alertSecondButtonReturn { self.saveDays(days) }
                 else { self.daysField.stringValue = String(self.getDays()) }
@@ -607,10 +713,11 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
         do {
             try setDays(days)
             daysField.stringValue = String(getDays())
+            settingsNote("已保存保留时间。")
             refresh()
         } catch {
             daysField.stringValue = String(getDays())
-            note("保存保留期限失败：" + error.localizedDescription, error: true)
+            settingsNote("保存保留期限失败：" + error.localizedDescription, error: true)
         }
     }
 
@@ -618,22 +725,17 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
 
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         guard clips.indices.contains(row), let identifier = tableColumn?.identifier else { return nil }
-        let field = tableView.makeView(withIdentifier: identifier, owner: self) as? NSTextField
-            ?? NSTextField(labelWithString: "")
-        field.identifier = identifier
-        field.lineBreakMode = .byTruncatingTail
-        field.maximumNumberOfLines = 1
+        let cell = tableView.makeView(withIdentifier: identifier, owner: self) as? HistoryResultView
+            ?? HistoryResultView(frame: .zero)
+        cell.identifier = identifier
         let clip = clips[row]
-        if identifier.rawValue == "content" {
-            // Bound rendering cost while keeping the complete text available to copy.
-            let preview = String(clip.text.prefix(400))
-            let excerpt = preview.components(separatedBy: .newlines).joined(separator: " ↵ ")
-            let name = clip.favoriteName.isEmpty ? "" : String(clip.favoriteName.prefix(120)) + " · "
-            field.stringValue = (clip.isFavorite ? "★ " + name : "") + excerpt
-        } else {
-            field.stringValue = dateFormatter.string(from: clip.copiedAt)
-        }
-        return field
+        cell.display(rowTerms.row(text: clip.text, alias: clip.favoriteName), favorite: clip.isFavorite,
+                     date: dateFormatter.string(from: clip.copiedAt), number: row < 9 ? row + 1 : nil)
+        return cell
+    }
+
+    func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
+        HistoryResultRowView()
     }
 
     func tableViewSelectionDidChange(_ notification: Notification) { updateSelectionButtons() }
