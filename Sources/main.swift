@@ -36,10 +36,12 @@ private final class ShelfApp: NSObject, NSApplicationDelegate {
             return
         }
 
-        capture = ClipboardCapture { [weak self] text in
+        capture = ClipboardCapture(onIssue: { [weak self] error in
+            self?.panel.showPasteHint(error.localizedDescription)
+        }) { [weak self] content in
             guard let self else { return }
             do {
-                try self.store.record(text, at: Date())
+                try self.store.record(content, at: Date())
                 self.panel.refresh()
             } catch { self.reportStorageError(error) }
         }
@@ -55,7 +57,7 @@ private final class ShelfApp: NSObject, NSApplicationDelegate {
         }, getDays: { [unowned self] in retentionDays }, setDays: { [unowned self] days in
             try prune(days: days)
             prefs.set(days, forKey: "RetentionDays")
-        })
+        }, loadContent: { [unowned self] in try store.content(for: $0) })
         makeMenuBar()
         let didRegister = registerShortcut(selectedChord)
         Logger(subsystem: "local.clipboardshelf.mac", category: "shortcut").notice("Global shortcut registered: \(didRegister, privacy: .public)")
@@ -201,21 +203,32 @@ private final class ShelfApp: NSObject, NSApplicationDelegate {
     }
 
     private func select(_ clip: Clip) {
-        guard let revision = capture.copy(clip.text) else {
-            showError("复制失败", "请再选一次这条记录。")
+        let revision: Int
+        do { revision = try capture.copy(store.content(for: clip)) }
+        catch {
+            showError("无法复制这条记录", error.localizedDescription)
             return
         }
         panel.dismiss()
+        if clip.kind == .image || clip.kind == .files {
+            autoPaste.cancel()
+            panel.showPasteHint("所选内容已复制，回到目标应用后按 ⌘V 粘贴。")
+            restoreFocus()
+            return
+        }
         guard autoPasteEnabled else { restoreFocus(); return }
         previousApp = nil
         autoPaste.pasteIfPossible(revision: revision) { [weak self] sent in
             guard let self, !sent else { return }
-            panel.showPasteHint("原文已复制。未能确认原输入框或自动粘贴权限，可按 ⌘V 粘贴。")
+            panel.showPasteHint("所选内容已复制，可回到目标应用按 ⌘V 粘贴。")
         }
     }
 
     private func restoreFocus() {
-        if let previousApp, !previousApp.isTerminated { previousApp.activate(options: []) }
+        if let previousApp, !previousApp.isTerminated,
+           NSWorkspace.shared.frontmostApplication?.processIdentifier == ProcessInfo.processInfo.processIdentifier {
+            previousApp.activate(options: [])
+        }
         previousApp = nil
     }
 

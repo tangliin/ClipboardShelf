@@ -94,14 +94,14 @@ final class HistoryResultView: NSTableCellView {
 
     required init?(coder: NSCoder) { fatalError("HistoryResultView is built in code") }
 
-    func display(_ row: ResultRow, favorite: Bool, date: String, number: Int?) {
+    func display(_ row: ResultRow, favorite: Bool, date: String, number: Int?, symbol: String = "doc.plaintext") {
         title.attributedStringValue = marked(row.title, ranges: row.titleMatches)
         snippet.attributedStringValue = marked(row.snippet, ranges: row.snippetMatches)
         snippet.isHidden = row.snippet.isEmpty || row.snippet == row.title
         titleCenter.constant = snippet.isHidden ? 0 : -8.5
         stamp.stringValue = date
         keyHint.stringValue = number.map { "⌘\($0)" } ?? ""
-        glyph.image = NSImage(systemSymbolName: favorite ? "star.fill" : "doc.plaintext", accessibilityDescription: nil)
+        glyph.image = NSImage(systemSymbolName: favorite ? "star.fill" : symbol, accessibilityDescription: nil)
         glyph.symbolConfiguration = NSImage.SymbolConfiguration(pointSize: 13, weight: .medium)
         glyph.contentTintColor = favorite ? ShelfPalette.jade : .secondaryLabelColor
         setAccessibilityLabel([favorite ? "收藏" : "", row.title, snippet.isHidden ? "" : row.snippet,

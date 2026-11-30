@@ -67,6 +67,7 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
     private let delete: (Int64) throws -> Void
     private let setFavorite: (Int64, Bool, String) throws -> Void
     private let preview = ClipPreview()
+    private let loadContent: (Clip) throws -> ClipContent
     private let scope = NSSegmentedControl(labels: ["全部记录", "收藏夹"], trackingMode: .selectOne, target: nil, action: nil)
     private let periods = NSPopUpButton()
     private let kinds = NSPopUpButton()
@@ -95,7 +96,7 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
     private let autoPaste = NSButton(checkboxWithTitle: "取用后粘贴到原输入框", target: nil, action: nil)
     private let autoPasteHelp = NSTextField(wrappingLabelWithString: "")
     private let autoPasteRow = NSStackView()
-    private let pasteExplanation = "自动粘贴需要「辅助功能」权限。无法自动粘贴时，可回到原输入框按 ⌘V。"
+    private let pasteExplanation = "文字自动粘贴需要「辅助功能」权限。图片和文件请在目标应用按 ⌘V。"
     private var autoPasteEnabled: (() -> Bool)?
     private var changeAutoPaste: ((Bool) -> Void)?
     private var nextPasteHint: String?
@@ -126,7 +127,9 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
          delete: @escaping (Int64) throws -> Void,
          setFavorite: @escaping (Int64, Bool, String) throws -> Void,
          getDays: @escaping () -> Int,
-         setDays: @escaping (Int) throws -> Void) {
+         setDays: @escaping (Int) throws -> Void,
+         loadContent: @escaping (Clip) throws -> ClipContent = { .text($0.text) }) {
+        self.loadContent = loadContent
         self.search = search
         self.choose = choose
         self.delete = delete
@@ -159,15 +162,19 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
         else { nextPasteHint = message }
     }
 
+    private var selectionUsesAutoPaste: Bool {
+        autoPaste.state == .on && selected?.kind != .image && selected?.kind != .files
+    }
+
     private var chooseHint: String {
-        let use = autoPaste.state == .on ? "粘贴" : "复制"
+        let use = selectionUsesAutoPaste ? "粘贴" : "复制"
         return "↑↓ 选择   ↩ \(use)   列表中按空格预览"
     }
 
     private func syncAutoPasteSetting() {
         let enabled = autoPasteEnabled?() == true
         autoPaste.state = enabled ? .on : .off
-        copyButton.title = enabled ? "粘贴所选" : "复制所选"
+        copyButton.title = selectionUsesAutoPaste ? "粘贴所选" : "复制所选"
     }
 
     @objc private func autoPasteChanged() {
@@ -234,7 +241,7 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
         window.level = .floating
         window.hidesOnDeactivate = false
 
-        query.placeholderString = "搜索内容或收藏名称"
+        query.placeholderString = "搜索内容、文件名或收藏名称"
         query.setAccessibilityLabel("搜索剪贴板历史")
         query.delegate = self
         query.sendsSearchStringImmediately = true
@@ -423,7 +430,7 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
         scope.action = #selector(filtersChanged)
         periods.addItems(withTitles: HistoryPeriod.allCases.map(\.rawValue))
         periods.toolTip = "近7天包含今天。上周从周一到周日。"
-        kinds.addItems(withTitles: ["全部类型", "文本", "链接"])
+        kinds.addItems(withTitles: ["全部类型", "文本", "链接", "图片", "文件"])
         periods.setAccessibilityLabel("日期范围")
         kinds.setAccessibilityLabel("内容类型")
         for menu in [periods, kinds] {
@@ -460,6 +467,8 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
         switch kinds.indexOfSelectedItem {
         case 1: kind = .text
         case 2: kind = .link
+        case 3: kind = .image
+        case 4: kind = .files
         default: kind = .all
         }
         return HistoryFilter(start: start, end: end, favoritesOnly: scope.selectedSegment == 1, kind: kind)
@@ -564,6 +573,7 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
     private func updateSelectionButtons() {
         remove.isEnabled = selected != nil
         copyButton.isEnabled = selected != nil
+        copyButton.title = selectionUsesAutoPaste ? "粘贴所选" : "复制所选"
         previewButton.isEnabled = selected != nil
         favoriteButton.isEnabled = selected != nil
         let favorite = selected?.isFavorite == true
@@ -602,7 +612,7 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
                 } else if scope.selectedSegment == 1 {
                     note("收藏夹为空。在「全部记录」中选中一条记录，点击「收藏」。")
                 } else {
-                    note("还没有记录。复制一段文字后，就能在这里找到。")
+                    note("还没有记录。复制文字、图片或文件后，就能在这里找到。")
                 }
             } else {
                 note(chooseHint)
@@ -640,7 +650,8 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
 
     @objc private func previewSelected() {
         guard let clip = selected, window.attachedSheet == nil else { return }
-        preview.show(text: clip.text, query: query.stringValue, from: window)
+        do { try preview.show(loadContent(clip), query: query.stringValue, from: window) }
+        catch { note(error.localizedDescription, error: true) }
     }
 
     @objc private func toggleFavorite() {
@@ -652,7 +663,7 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
         guard let clip = selected, clip.isFavorite, window.attachedSheet == nil else { return }
         let alert = NSAlert()
         alert.messageText = "收藏名称"
-        alert.informativeText = "可以按名称搜索这条收藏，留空则只显示原文。"
+        alert.informativeText = "可以按名称搜索这条收藏，留空则显示原始标题。"
         let name = NSTextField(string: clip.favoriteName)
         name.frame = NSRect(x: 0, y: 0, width: 300, height: 24)
         name.setAccessibilityLabel("收藏名称")
@@ -730,7 +741,7 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
         cell.identifier = identifier
         let clip = clips[row]
         cell.display(rowTerms.row(text: clip.text, alias: clip.favoriteName), favorite: clip.isFavorite,
-                     date: dateFormatter.string(from: clip.copiedAt), number: row < 9 ? row + 1 : nil)
+                     date: dateFormatter.string(from: clip.copiedAt), number: row < 9 ? row + 1 : nil, symbol: clip.kind.symbol)
         return cell
     }
 
@@ -738,7 +749,10 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
         HistoryResultRowView()
     }
 
-    func tableViewSelectionDidChange(_ notification: Notification) { updateSelectionButtons() }
+    func tableViewSelectionDidChange(_ notification: Notification) {
+        updateSelectionButtons()
+        if selected != nil { note(chooseHint) }
+    }
 
     func controlTextDidChange(_ notification: Notification) {
         guard (notification.object as? NSSearchField) === query else { return }
