@@ -1,7 +1,7 @@
 Unicode true
 RequestExecutionLevel user
 Name "拾贴 1.3"
-OutFile "../build/windows/ClipboardShelf-1.3-Windows-Setup.exe"
+OutFile "${__FILEDIR__}\..\build\windows\ClipboardShelf-1.3-Windows-Setup.exe"
 InstallDir "$LOCALAPPDATA\Programs\ClipboardShelf"
 Icon "ClipboardShelf.ico"
 UninstallIcon "ClipboardShelf.ico"
@@ -41,8 +41,8 @@ FunctionEnd
 Section "拾贴"
   SetShellVarContext current
   SetOutPath "$INSTDIR"
-  File "../build/windows/ClipboardShelf.exe"
-  File "../LICENSE"
+  File "${__FILEDIR__}\..\build\windows\ClipboardShelf.exe"
+  File "${__FILEDIR__}\..\LICENSE"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   CreateShortCut "$SMPROGRAMS\拾贴.lnk" "$INSTDIR\ClipboardShelf.exe"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ClipboardShelf" "DisplayName" "拾贴"

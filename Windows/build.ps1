@@ -32,6 +32,7 @@ if ($Test) {
 if ($Package) {
     $cmd = Get-Command makensis.exe -ErrorAction SilentlyContinue
     if ($cmd) { $nsis = $cmd.Source } else { $nsis = Join-Path ${env:ProgramFiles(x86)} 'NSIS\makensis.exe' }
+    if (!(Test-Path -LiteralPath $exe -PathType Leaf)) { throw "Application executable missing at $exe" }
     & $nsis /INPUTCHARSET UTF8 "$PSScriptRoot\Installer.nsi"
     if ($LASTEXITCODE) { throw 'Installer build failed.' }
 }
