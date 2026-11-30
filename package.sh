@@ -20,7 +20,7 @@ trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 
 # Stage only a fresh app bundle and the drag-to-install destination.
-./build.sh "$stage/payload"
+bash ./build.sh "$stage/payload"
 ln -s /Applications "$stage/payload/Applications"
 hdiutil create -quiet -srcfolder "$stage/payload" -fs HFS+ -format UDZO \
     -volname "拾贴 $version" -nospotlight "$stage/$release"

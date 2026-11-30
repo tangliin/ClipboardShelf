@@ -4,7 +4,7 @@
 
 ## 安装
 
-1. 在本仓库的 **Releases** 下载 `ClipboardShelf-1.1-universal.dmg`。这一份安装包适用于运行 macOS 14 或更新版本的 Apple 芯片和 Intel Mac。
+1. 下载 `ClipboardShelf-1.1-universal.dmg`，适用于运行 macOS 14 或更新版本的 Apple 芯片和 Intel Mac。[前往 Releases 下载](https://github.com/tangliin/ClipboardShelf/releases/latest)
 2. 双击打开磁盘映像，把「拾贴」拖入「应用程序」，然后推出安装磁盘。
 3. 从「应用程序」打开「拾贴」。如果系统询问是否允许访问其他应用复制的内容，允许后即可开始记录。
 
@@ -30,9 +30,9 @@
 
 | 命令 | 结果 |
 | --- | --- |
-| `./build.sh` | 生成 `build/拾贴.app`，可直接打开 |
-| `./test.sh` | 运行剪贴板读取、历史存储和快捷键测试 |
-| `./package.sh` | 生成通用安装包 `build/ClipboardShelf-1.1-universal.dmg` |
+| `bash ./build.sh` | 生成 `build/拾贴.app`，可直接打开 |
+| `bash ./test.sh` | 运行剪贴板读取、历史存储和快捷键测试 |
+| `bash ./package.sh` | 生成通用安装包 `build/ClipboardShelf-1.1-universal.dmg` |
 
 ## 许可证
 
