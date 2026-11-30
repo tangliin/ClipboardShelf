@@ -59,11 +59,17 @@ struct Store12Check {
         try expect("Favorite first", all[1].id == 7)
         try expect("Case-insensitive literal alias search",
                    try store.search("lInK_%", limit: 10, offset: 0).map(\.id) == [8])
+        try expect("Unordered terms can span alias and original text",
+                   try store.search("资料　\t Link_%\nEXAMPLE.org", limit: 5, offset: 0).map(\.id) == [8])
+        try expect("Every search term is required", try store.search("参考 missing", limit: 20, offset: 0).isEmpty)
+        try expect("Whitespace alone preserves favorite-first ordering",
+                   try store.search("　 \t\n", limit: 100, offset: 0).map(\.id) == all.map(\.id))
+        try expect("Quotes and punctuation are literal", try store.search("资料 '", limit: 20, offset: 0).isEmpty)
         try expect("Equal timestamps sort by descending ID",
                    all.filter { $0.copiedAt == time(1410) }.map(\.text) == ["适用新版","https://swift.org/"])
         let combined = HistoryFilter(start: time(1400), end: time(1410), favoritesOnly: true, kind: .link)
         try expect("Intersect date, keyword, favorite and kind",
-                   try store.search("参考", filter: combined, limit: 1, offset: 0).map(\.id) == [8])
+                   try store.search("参考 example", filter: combined, limit: 1, offset: 0).map(\.id) == [8])
         let range = HistoryFilter(start: time(1300), end: time(1502), kind: .link)
         try expect("Filter before paginating", try store.search("", filter: range, limit: 1, offset: 2).map(\.id) == [10])
         try expect("Exclusive end excludes later link",
@@ -93,6 +99,10 @@ struct Store12Check {
         }
         let restored = try HistoryStore(url: retryFile)
         try expect("Retry after rollback preserves rows", try restored.search("", limit: 10, offset: 0).map(\.id) == [10,9,8,7])
+        let original = "Mémo\u{0}😀 ÉTÉ\r\n第二行"
+        try restored.record(original, at: time(1600))
+        let unicode = try restored.search("第二行\nété\tMémo\u{0}😀", limit: 5, offset: 0)
+        try expect("Unicode case matching across NUL/newline preserves original", unicode.map(\.text) == [original])
         print("Passed SQLite v1 migration, rollback/retry, type and date filters, favorites, alias search, deduplication, ordering, pagination, and retention.")
     }
 }

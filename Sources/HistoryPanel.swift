@@ -68,6 +68,13 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
     private let more = NSButton(title: "显示更多", target: nil, action: nil)
     private let remove = NSButton(title: "删除所选", target: nil, action: nil)
     private let copyButton = NSButton(title: "复制所选", target: nil, action: nil)
+    private let autoPaste = NSButton(checkboxWithTitle: "取用后粘贴到原输入框", target: nil, action: nil)
+    private let autoPasteHelp = NSTextField(wrappingLabelWithString: "")
+    private let autoPasteRow = NSStackView()
+    private let pasteExplanation = "自动粘贴需要「辅助功能」权限。无法自动粘贴时，可回到原输入框按 ⌘V。"
+    private var autoPasteEnabled: (() -> Bool)?
+    private var changeAutoPaste: ((Bool) -> Void)?
+    private var nextPasteHint: String?
     private let shortcutLabel = NSTextField(labelWithString: "")
     private let shortcutRow = NSStackView()
     private let recordingMessage = NSTextField(wrappingLabelWithString: "")
@@ -114,6 +121,38 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
         shortcutRow.isHidden = false
     }
 
+    func configureAutoPaste(enabled: @escaping () -> Bool, change: @escaping (Bool) -> Void) {
+        autoPasteEnabled = enabled
+        changeAutoPaste = change
+        syncAutoPasteSetting()
+        autoPasteRow.isHidden = false
+    }
+
+    // A failed paste must never bring this panel back over the original input field.
+    func showPasteHint(_ message: String) {
+        if isVisible { autoPasteHelp.stringValue = message }
+        else { nextPasteHint = message }
+    }
+
+    private var chooseHint: String {
+        autoPaste.state == .on ? "↑↓ 选择，回车粘贴到原输入框。Tab 进入列表，空格预览。"
+                               : "↑↓ 选择，回车复制。Tab 进入列表，空格预览。"
+    }
+
+    private func syncAutoPasteSetting() {
+        let enabled = autoPasteEnabled?() == true
+        autoPaste.state = enabled ? .on : .off
+        copyButton.title = enabled ? "粘贴所选" : "复制所选"
+    }
+
+    @objc private func autoPasteChanged() {
+        autoPasteHelp.stringValue = pasteExplanation
+        changeAutoPaste?(autoPaste.state == .on)
+        // The preference callback decides what to persist if authorization is unavailable.
+        syncAutoPasteSetting()
+        if !clips.isEmpty { note(chooseHint) }
+    }
+
     func keepCurrentShortcutIfRecording() -> Bool {
         guard let sheet = recordingAlert?.window, NSApp.isActive, sheet.isKeyWindow else { return false }
         finishRecording()
@@ -128,6 +167,9 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
             didPosition = true
         }
         if let currentShortcut { shortcutLabel.stringValue = currentShortcut() }
+        syncAutoPasteSetting()
+        autoPasteHelp.stringValue = nextPasteHint ?? pasteExplanation
+        nextPasteHint = nil
         query.stringValue = ""
         daysField.stringValue = String(getDays())
         load(limit: pageSize, preservingID: nil)
@@ -232,6 +274,21 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
         }
         shortcutRow.isHidden = true
 
+        autoPaste.target = self
+        autoPaste.action = #selector(autoPasteChanged)
+        autoPaste.toolTip = "回车、双击或点击「粘贴所选」时生效"
+        autoPaste.setAccessibilityHelp(pasteExplanation)
+        autoPasteHelp.font = .preferredFont(forTextStyle: .footnote)
+        autoPasteHelp.textColor = .secondaryLabelColor
+        autoPasteHelp.stringValue = pasteExplanation
+        autoPasteRow.orientation = .vertical
+        autoPasteRow.alignment = .leading
+        autoPasteRow.spacing = 2
+        autoPasteRow.addArrangedSubview(autoPaste)
+        autoPasteRow.addArrangedSubview(autoPasteHelp)
+        autoPasteHelp.widthAnchor.constraint(equalTo: autoPasteRow.widthAnchor).isActive = true
+        autoPasteRow.isHidden = true
+
         status.font = .preferredFont(forTextStyle: .footnote)
         status.textColor = .secondaryLabelColor
         status.lineBreakMode = .byTruncatingTail
@@ -240,7 +297,7 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
         let root = NSView()
         window.contentView = root
         let filters = buildFilters()
-        let rows: [NSView] = [query, filters, customDates, scroll, items, settings, shortcutRow, status]
+        let rows: [NSView] = [query, filters, customDates, scroll, items, settings, shortcutRow, autoPasteRow, status]
         let stack = NSStackView(views: rows)
         stack.orientation = .vertical
         stack.alignment = .leading
@@ -442,7 +499,7 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
                     note("还没有记录。复制一段文字后，就能在这里找到。")
                 }
             } else {
-                note("↑↓ 选择，回车复制。Tab 进入列表，空格预览。")
+                note(chooseHint)
             }
         } catch {
             clips.removeAll()

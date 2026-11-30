@@ -40,9 +40,10 @@ final class ClipboardCapture {
     deinit { timer?.invalidate() }
 
     @discardableResult
-    func copy(_ text: String) -> Bool {
+    func copy(_ text: String) -> Int? {
         lastChange = pasteboard.clearContents()
-        return pasteboard.setString(text, forType: .string)
+        guard pasteboard.setString(text, forType: .string), pasteboard.changeCount == lastChange else { return nil }
+        return lastChange
     }
 
     private func captureChange() {

@@ -1,4 +1,6 @@
 import AppKit
+import ApplicationServices
+import OSLog
 
 private final class ShelfApp: NSObject, NSApplicationDelegate {
     private var store: HistoryStore!
@@ -10,6 +12,8 @@ private final class ShelfApp: NSObject, NSApplicationDelegate {
         shortcut == nil ? "未启用（\(selectedChord.label)）" : selectedChord.label
     }
     private var statusItem: NSStatusItem?
+    private let autoPaste = AutoPaste()
+    private var autoPasteEnabled: Bool { prefs.bool(forKey: "AutoPasteEnabled") }
     private var previousApp: NSRunningApplication?
     private var cleanupTimer: Timer?
     private var paused = false
@@ -53,7 +57,8 @@ private final class ShelfApp: NSObject, NSApplicationDelegate {
             prefs.set(days, forKey: "RetentionDays")
         })
         makeMenuBar()
-        _ = registerShortcut(selectedChord)
+        let didRegister = registerShortcut(selectedChord)
+        Logger(subsystem: "local.clipboardshelf.mac", category: "shortcut").notice("Global shortcut registered: \(didRegister, privacy: .public)")
         panel.configureShortcut(current: { [unowned self] in shortcutLabel },
                                 change: { [unowned self] chord in
             guard registerShortcut(chord) else {
@@ -63,6 +68,15 @@ private final class ShelfApp: NSObject, NSApplicationDelegate {
             }
             chord.save(to: prefs)
             refreshStatus()
+        })
+        panel.configureAutoPaste(enabled: { [unowned self] in autoPasteEnabled }, change: { [unowned self] enabled in
+            prefs.set(enabled, forKey: "AutoPasteEnabled")
+            autoPaste.cancel()
+            guard enabled else { return }
+            let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+            if !AXIsProcessTrustedWithOptions(options) {
+                panel.showPasteHint("请在系统设置的「隐私与安全性 → 辅助功能」中允许拾贴。授权前可按 ⌘V 粘贴。")
+            }
         })
         paused = prefs.bool(forKey: "Paused")
         if !paused { capture.start() }
@@ -168,15 +182,15 @@ private final class ShelfApp: NSObject, NSApplicationDelegate {
     }
 
     private func togglePanel() {
-        if panel.isVisible && NSApp.isActive { panel.dismiss(); restoreFocus() }
+        if panel.isVisible && NSApp.isActive { autoPaste.cancel(); panel.dismiss(); restoreFocus() }
         else { openHistory() }
     }
 
     @objc private func openHistory() {
-        if let active = NSWorkspace.shared.frontmostApplication,
-           active.processIdentifier != ProcessInfo.processInfo.processIdentifier {
-            previousApp = active
-        }
+        autoPaste.cancel()
+        let active = NSWorkspace.shared.frontmostApplication
+        previousApp = active?.processIdentifier == ProcessInfo.processInfo.processIdentifier ? nil : active
+        if autoPasteEnabled { autoPaste.captureTarget() }
         cleanup()
         panel.show()
         if let message = storageError {
@@ -187,12 +201,17 @@ private final class ShelfApp: NSObject, NSApplicationDelegate {
     }
 
     private func select(_ clip: Clip) {
-        guard capture.copy(clip.text) else {
+        guard let revision = capture.copy(clip.text) else {
             showError("复制失败", "请再选一次这条记录。")
             return
         }
         panel.dismiss()
-        restoreFocus()
+        guard autoPasteEnabled else { restoreFocus(); return }
+        previousApp = nil
+        autoPaste.pasteIfPossible(revision: revision) { [weak self] sent in
+            guard let self, !sent else { return }
+            panel.showPasteHint("原文已复制。未能确认原输入框或自动粘贴权限，可按 ⌘V 粘贴。")
+        }
     }
 
     private func restoreFocus() {
@@ -214,6 +233,7 @@ private final class ShelfApp: NSObject, NSApplicationDelegate {
     @objc private func quitApp() { NSApp.terminate(nil) }
 
     func applicationWillTerminate(_ notification: Notification) {
+        autoPaste.cancel()
         capture?.stop()
         cleanupTimer?.invalidate()
         NSWorkspace.shared.notificationCenter.removeObserver(self)

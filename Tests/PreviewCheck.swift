@@ -16,8 +16,10 @@ struct PreviewCheck {
         parent.makeFirstResponder(search)
         let preview = ClipPreview()
         let lines = String(repeating: "换行测试🙂\n", count: 130)
-        let query = "例😀.org"
-        let text = lines + "例😀.ORG\n" + lines + "例😀.orG\n例😀Xorg\n结尾"
+        // Search order differs from document order; the sheet must scroll to the earliest hit.
+        // The alias-only word is absent from the body and should add no highlight.
+        let query = " ÉTÉ　例😀.org\t别名词"
+        let text = lines + "例😀.ORG\n" + lines + "例😀.orG\n例😀Xorg\n结尾 été"
         let original = text as NSString
         for closeKey in [kVK_Space, kVK_Escape] {
             preview.show(text: text, query: query, from: parent)
@@ -28,7 +30,7 @@ struct PreviewCheck {
             precondition(view.string == text && view.isSelectable && !view.isEditable)
             let attrs = view.textStorage!
             let match = original.range(of: "例😀.ORG")
-            for needle in ["例😀.ORG", "例😀.orG"] {
+            for needle in ["例😀.ORG", "例😀.orG", "été"] {
                 let range = original.range(of: needle)
                 precondition(attrs.attribute(.backgroundColor, at: range.location, effectiveRange: nil) != nil)
             }

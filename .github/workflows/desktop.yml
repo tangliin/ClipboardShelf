@@ -1,0 +1,86 @@
+name: Desktop build and release
+on:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish the tested version from main to GitHub Releases
+        type: boolean
+        default: false
+concurrency:
+  group: desktop-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+permissions:
+  contents: read
+
+jobs:
+  mac:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash ./test.sh
+      - run: bash ./package.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mac
+          path: build/*.dmg
+          if-no-files-found: error
+
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Ensure NSIS is available
+        shell: powershell
+        run: |
+          if (!(Test-Path "${env:ProgramFiles(x86)}\NSIS\makensis.exe") -and !(Get-Command makensis.exe -ErrorAction SilentlyContinue)) {
+            choco install nsis --yes --no-progress
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+      - name: Build and test on Windows
+        shell: powershell
+        run: .\Windows\build.ps1 -Test -Package -IsolatedDesktopTest
+      - name: Test installation and removal
+        shell: powershell
+        run: |
+          $setup = Get-Item build/windows/*-Setup.exe
+          $r = Start-Process $setup.FullName -ArgumentList '/S' -Wait -PassThru
+          if ($r.ExitCode) { throw "Install failed ($($r.ExitCode))" }
+          $dir = "$env:LOCALAPPDATA\Programs\ClipboardShelf"
+          $installed = Join-Path $dir 'ClipboardShelf.exe'
+          if ((Get-FileHash $installed).Hash -ne (Get-FileHash build/windows/ClipboardShelf.exe).Hash) { throw 'Installed executable mismatch.' }
+          $r = Start-Process "$dir\Uninstall.exe" -ArgumentList "/S _?=$dir" -Wait -PassThru
+          if ($r.ExitCode -or (Test-Path $installed)) { throw 'Uninstall failed.' }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: |
+            build/windows/*-Setup.exe
+            build/windows/ClipboardShelf.exe
+          if-no-files-found: error
+
+  release:
+    if: github.event_name == 'workflow_dispatch' && inputs.publish && github.ref == 'refs/heads/main'
+    needs: [mac, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Publish both installers and checksums
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(python3 -c 'import plistlib; print(plistlib.load(open("../Info.plist","rb"))["CFBundleShortVersionString"])')
+          test -f "ClipboardShelf-$version-universal.dmg"
+          test -f "ClipboardShelf-$version-Windows-Setup.exe"
+          test -f ClipboardShelf.exe
+          sha256sum *.exe *.dmg > SHA256SUMS.txt
+          gh release create "v$version" --target "$GITHUB_SHA" --title "拾贴 $version · Mac 与 Windows" --notes-file ../RELEASE.md *.dmg *.exe SHA256SUMS.txt

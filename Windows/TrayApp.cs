@@ -1,0 +1,532 @@
+using System;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Drawing;
+using System.Globalization;
+using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Threading;
+using System.Windows.Forms;
+using FormsTimer = System.Windows.Forms.Timer;
+
+namespace ClipboardShelf
+{
+    internal static class Program
+    {
+        [STAThread]
+        private static void Main()
+        {
+            bool first;
+            using (var singleton = new Mutex(true, @"Local\ClipboardShelf.Windows", out first))
+            {
+                if (!first)
+                {
+                    MessageBox.Show("拾贴已经在运行，可从系统托盘打开。", "拾贴");
+                    return;
+                }
+                try
+                {
+                    Application.EnableVisualStyles();
+                    Application.SetCompatibleTextRenderingDefault(false);
+                    string directory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ClipboardShelf");
+                    using (var tray = new TrayApp(directory)) Application.Run(tray);
+                }
+                catch (Exception ex)
+                {
+                    MessageBox.Show("拾贴无法运行。\n" + ex.Message, "拾贴", MessageBoxButtons.OK, MessageBoxIcon.Error);
+                }
+                finally { singleton.ReleaseMutex(); }
+            }
+        }
+    }
+
+    internal sealed class TrayApp : ApplicationContext
+    {
+        private readonly HistoryStore store;
+        private readonly HistoryWindow history;
+        private readonly Listener window;
+        private readonly NotifyIcon icon;
+        private readonly Icon image;
+        private readonly ContextMenuStrip menu = new ContextMenuStrip();
+        private readonly FormsTimer retry = new FormsTimer { Interval = 45 };
+        private readonly FormsTimer prune = new FormsTimer { Interval = 15 * 60 * 1000 };
+        private readonly ToolStripMenuItem pause = new ToolStripMenuItem("暂停记录");
+        private readonly ToolStripMenuItem show = new ToolStripMenuItem("打开历史记录");
+        private readonly string shortcutPath;
+        private Shortcut shortcut;
+        private int hotKeyId;
+        private uint lastSequence;
+        private int remainingAttempts;
+        private bool paused;
+        private bool closing;
+        private Form settings;
+        private readonly AutoPaste autoPaste = new AutoPaste();
+        private readonly string autoPastePath;
+        private bool autoPasteEnabled;
+        private DateTime lastStorageWarning = DateTime.MinValue;
+
+        public TrayApp(string directory)
+        {
+            store = new HistoryStore(directory);
+            shortcutPath = Path.Combine(directory, "shortcut.txt");
+            shortcut = Shortcut.Read(shortcutPath);
+            history = new HistoryWindow(store, CopyOriginal, ShowSettings);
+            autoPastePath = Path.Combine(directory, "auto-paste.enabled");
+            autoPasteEnabled = File.Exists(autoPastePath);
+            history.ConfigureAutoPaste(delegate { return autoPasteEnabled; }, SetAutoPaste);
+            history.VisibleChanged += delegate
+            {
+                // UseSelection hides the panel immediately before invoking CopyOriginal.
+                // A plain dismissal has no AfterCopy and must discard its captured target.
+                if (history.Visible || closing || !history.IsHandleCreated) return;
+                long session = autoPaste.Session;
+                history.BeginInvoke(new Action(delegate { if (autoPaste.Session == session) autoPaste.Cancel(); }));
+            };
+            window = new Listener(ClipboardChanged, OnHotKey);
+            if (!Native.AddClipboardFormatListener(window.Handle)) throw new Win32Exception(Marshal.GetLastWin32Error());
+            // A queued notification for the pre-launch clipboard must not capture that old content.
+            lastSequence = Native.GetClipboardSequenceNumber();
+            retry.Tick += delegate { retry.Stop(); ReadCurrent(); };
+            prune.Tick += delegate
+            {
+                try { store.Prune(); history.RefreshHistory(); }
+                catch (Exception) { WarnStorage(); }
+            };
+            prune.Start();
+            image = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
+            if (image != null) history.Icon = image;
+            icon = new NotifyIcon { Icon = image ?? SystemIcons.Application, Text = "拾贴", ContextMenuStrip = menu };
+            show.Click += delegate { OpenHistory(); };
+            pause.Click += delegate
+            {
+                paused = !paused;
+                retry.Stop();
+                remainingAttempts = 0;
+                lastSequence = Native.GetClipboardSequenceNumber();
+                pause.Checked = paused;
+                pause.Text = paused ? "继续记录" : "暂停记录";
+                icon.Text = paused ? "拾贴 · 已暂停" : "拾贴";
+            };
+            menu.Items.Add(show);
+            menu.Items.Add(pause);
+            menu.Items.Add("设置…", null, delegate { ShowSettings(); });
+            menu.Items.Add("反馈与建议…", null, delegate
+            {
+                try { Process.Start(new ProcessStartInfo("https://github.com/tangliin/ClipboardShelf/issues") { UseShellExecute = true }); }
+                catch (Win32Exception) { Notify("无法打开默认浏览器。"); }
+            });
+            menu.Items.Add(new ToolStripSeparator());
+            menu.Items.Add("退出拾贴", null, delegate { ExitThread(); });
+            icon.MouseClick += delegate(object sender, MouseEventArgs e)
+            {
+                if (e.Button == MouseButtons.Left) OpenHistory();
+            };
+            icon.Visible = true;
+            if (Register(shortcut, 1)) hotKeyId = 1;
+            else Notify("全局快捷键未能注册，请从托盘打开“设置”更换组合。");
+            UpdateShortcutLabel();
+        }
+
+        private void Notify(string text)
+        {
+            icon.ShowBalloonTip(4500, "拾贴", text, ToolTipIcon.Info);
+        }
+
+        private void WarnStorage()
+        {
+            if (DateTime.UtcNow - lastStorageWarning < TimeSpan.FromMinutes(2)) return;
+            lastStorageWarning = DateTime.UtcNow;
+            Notify("历史记录读写失败，请检查本地存储空间和文件权限。");
+        }
+
+        private void ClipboardChanged()
+        {
+            if (paused || closing || Native.GetClipboardSequenceNumber() == lastSequence) return;
+            remainingAttempts = 8;
+            retry.Stop();
+            ReadCurrent();
+        }
+
+        private void ReadCurrent()
+        {
+            if (paused || closing || remainingAttempts == 0) return;
+            --remainingAttempts;
+            string text;
+            uint sequence;
+            if (!ClipboardReader.TryRead(window.Handle, lastSequence, out sequence, out text))
+            {
+                if (remainingAttempts > 0) retry.Start();
+                return;
+            }
+            lastSequence = sequence;
+            if (String.IsNullOrEmpty(text)) return;
+            try { store.Add(text); history.RefreshHistory(); }
+            catch (Exception) { WarnStorage(); }
+        }
+
+        private void OpenHistory()
+        {
+            if (settings != null) { settings.Activate(); return; }
+            if (!history.Enabled) { history.ShowHistory(); return; }
+            autoPaste.Capture(autoPasteEnabled);
+            history.ShowHistory();
+        }
+
+        private void CopyOriginal(string text)
+        {
+            autoPaste.BeginCopy(); // Claim the selection before OLE can pump the queued panel dismissal.
+            // The marker travels with this exact clipboard item. A later external copy never inherits
+            // a suppression window, even if it arrives before our notification is delivered.
+            var data = new DataObject();
+            data.SetText(text, TextDataFormat.UnicodeText);
+            byte[] nonce = Guid.NewGuid().ToByteArray();
+            using (var marker = new MemoryStream(nonce))
+            {
+                data.SetData(ClipboardReader.OwnFormat, false, marker);
+                Clipboard.SetDataObject(data, true, 4, 35);
+            }
+            uint sequence = autoPasteEnabled ? ClipboardReader.ConfirmedWrite(window.Handle, nonce) : 0;
+            autoPaste.AfterCopy(autoPasteEnabled, sequence, delegate(string hint)
+            {
+                history.ShowPasteHint(hint);
+                if (autoPasteEnabled && !history.Visible && !closing) Notify(hint);
+            });
+        }
+
+        private void SetAutoPaste(bool enabled)
+        {
+            if (enabled) File.WriteAllText(autoPastePath, "1"); else File.Delete(autoPastePath);
+            autoPaste.Cancel();
+            autoPasteEnabled = enabled;
+        }
+
+        private void OnHotKey(int id)
+        {
+            if (closing || id == 0 || id != hotKeyId) return;
+            if (history.Visible && history.Enabled && history.ContainsFocus && settings == null)
+            {
+                history.Hide();
+                autoPaste.Dismiss();
+                return;
+            }
+            OpenHistory();
+        }
+
+        private bool Register(Shortcut chord, int id)
+        {
+            return Native.RegisterHotKey(window.Handle, id, chord.Modifiers | 0x4000u, (uint)chord.Key);
+        }
+
+        private void UpdateShortcutLabel()
+        {
+            show.ShortcutKeyDisplayString = hotKeyId == 0 ? "" : shortcut.ToString();
+        }
+
+        private void ApplyShortcut(Shortcut candidate)
+        {
+            if (hotKeyId != 0 && candidate.Equals(shortcut)) return;
+            int newId = hotKeyId == 1 ? 2 : 1;
+            if (!Register(candidate, newId)) throw new InvalidOperationException("此组合已被占用或无法注册，请换一个。");
+            try { candidate.Save(shortcutPath); }
+            catch { Native.UnregisterHotKey(window.Handle, newId); throw; }
+            if (hotKeyId != 0) Native.UnregisterHotKey(window.Handle, hotKeyId);
+            hotKeyId = newId;
+            shortcut = candidate;
+            UpdateShortcutLabel();
+        }
+
+        private void ShowSettings()
+        {
+            if (settings != null) { settings.Activate(); return; }
+            using (var form = new Form { Text = "拾贴设置", Font = SystemFonts.MessageBoxFont,
+                AutoScaleMode = AutoScaleMode.Font, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                FormBorderStyle = FormBorderStyle.FixedDialog, MinimizeBox = false, MaximizeBox = false,
+                ShowInTaskbar = false, StartPosition = history.Visible ? FormStartPosition.CenterParent : FormStartPosition.CenterScreen })
+            {
+                var layout = new TableLayoutPanel { AutoSize = true, ColumnCount = 1, Padding = new Padding(12), Dock = DockStyle.Fill };
+                form.Controls.Add(layout);
+                layout.Controls.Add(new Label { Text = hotKeyId == 0 ? "全局快捷键（当前未启用）" : "全局快捷键", AutoSize = true });
+                var keys = new FlowLayoutPanel { AutoSize = true, WrapContents = false };
+                var ctrl = new CheckBox { Text = "Ctrl", AutoSize = true, Checked = (shortcut.Modifiers & 2) != 0 };
+                var alt = new CheckBox { Text = "Alt", AutoSize = true, Checked = (shortcut.Modifiers & 1) != 0 };
+                var shift = new CheckBox { Text = "Shift", AutoSize = true, Checked = (shortcut.Modifiers & 4) != 0 };
+                var win = new CheckBox { Text = "Win", AutoSize = true, Checked = (shortcut.Modifiers & 8) != 0 };
+                var key = new ComboBox { DropDownStyle = ComboBoxStyle.DropDownList, Width = 82, AccessibleName = "主键" };
+                foreach (Keys item in Shortcut.Choices()) key.Items.Add(new Shortcut.KeyItem(item));
+                for (int i = 0; i < key.Items.Count; ++i)
+                    if (((Shortcut.KeyItem)key.Items[i]).Key == shortcut.Key) key.SelectedIndex = i;
+                var applyKey = new Button { Text = "应用快捷键", AutoSize = true };
+                keys.Controls.AddRange(new Control[] { ctrl, alt, shift, win, key, applyKey });
+                layout.Controls.Add(keys);
+                layout.Controls.Add(new Label { Text = "普通记录保留天数（收藏长期保留）", AutoSize = true, Margin = new Padding(3, 12, 3, 3) });
+                var days = new NumericUpDown { Minimum = 1, Maximum = 3650, Value = store.RetentionDays, AccessibleName = "保留天数", Width = 82 };
+                var applyDays = new Button { Text = "应用天数", AutoSize = true };
+                var daysRow = new FlowLayoutPanel { AutoSize = true };
+                daysRow.Controls.AddRange(new Control[] { days, applyDays });
+                layout.Controls.Add(daysRow);
+                var status = new Label { AutoSize = true, MaximumSize = new Size(420, 0) };
+                layout.Controls.Add(status);
+                var close = new Button { Text = "关闭", DialogResult = DialogResult.Cancel, AutoSize = true };
+                layout.Controls.Add(close);
+                form.CancelButton = close;
+                applyKey.Click += delegate
+                {
+                    uint mods = (ctrl.Checked ? 2u : 0) | (alt.Checked ? 1u : 0) | (shift.Checked ? 4u : 0) | (win.Checked ? 8u : 0);
+                    if ((mods & 11) == 0 || key.SelectedItem == null) { status.Text = "至少选择 Ctrl、Alt 或 Win 中的一个，并选择主键。"; return; }
+                    try
+                    {
+                        ApplyShortcut(new Shortcut(mods, ((Shortcut.KeyItem)key.SelectedItem).Key));
+                        status.Text = "当前快捷键：" + shortcut;
+                    }
+                    catch (Exception ex) { status.Text = ex.Message; }
+                };
+                applyDays.Click += delegate
+                {
+                    int value = (int)days.Value;
+                    if (value < store.RetentionDays && MessageBox.Show(form, "缩短后会立即清理超期的普通记录，继续吗？",
+                        "更改保留时间", MessageBoxButtons.OKCancel, MessageBoxIcon.Question,
+                        MessageBoxDefaultButton.Button2) != DialogResult.OK) return;
+                    try { store.SetRetentionDays(value); history.RefreshHistory(); status.Text = "已保存保留天数。"; }
+                    catch (Exception) { status.Text = "无法保存保留设置，请检查存储空间和文件权限。"; }
+                };
+                settings = form;
+                try { if (history.Visible) form.ShowDialog(history); else form.ShowDialog(); }
+                finally { settings = null; }
+            }
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing && !closing)
+            {
+                closing = true;
+                autoPaste.Dispose();
+                retry.Dispose();
+                prune.Dispose();
+                Native.RemoveClipboardFormatListener(window.Handle);
+                if (hotKeyId != 0) Native.UnregisterHotKey(window.Handle, hotKeyId);
+                window.DestroyHandle();
+                icon.Visible = false;
+                icon.Dispose();
+                menu.Dispose();
+                history.Dispose();
+                if (image != null) image.Dispose();
+            }
+            base.Dispose(disposing);
+        }
+    }
+
+    internal sealed class Shortcut
+    {
+        public readonly uint Modifiers;
+        public readonly Keys Key;
+        public Shortcut(uint modifiers, Keys key) { Modifiers = modifiers; Key = key; }
+
+        public bool Equals(Shortcut other) { return other != null && Modifiers == other.Modifiers && Key == other.Key; }
+
+        private static Keys PhysicalGrave
+        {
+            get
+            {
+                uint mapped = Native.MapVirtualKey(0x29, 3); // Scan code of the key immediately left of 1.
+                return mapped > 0 && mapped < 255 ? (Keys)mapped : Keys.Oemtilde;
+            }
+        }
+
+        public static System.Collections.Generic.IEnumerable<Keys> Choices()
+        {
+            return StandardChoices().Concat(new Keys[] { PhysicalGrave }).Distinct();
+        }
+
+        private static System.Collections.Generic.IEnumerable<Keys> StandardChoices()
+        {
+            for (Keys key = Keys.A; key <= Keys.Z; ++key) yield return key;
+            for (Keys key = Keys.D0; key <= Keys.D9; ++key) yield return key;
+            for (Keys key = Keys.F1; key <= Keys.F11; ++key) yield return key;
+            foreach (Keys key in new Keys[] { Keys.Oemtilde, Keys.OemMinus, Keys.Oemplus, Keys.OemOpenBrackets,
+                Keys.OemCloseBrackets, Keys.OemPipe, Keys.OemSemicolon, Keys.OemQuotes, Keys.Oemcomma,
+                Keys.OemPeriod, Keys.OemQuestion, Keys.Space, Keys.Home, Keys.End, Keys.Insert })
+                yield return key;
+        }
+
+        public static Shortcut Read(string path)
+        {
+            if (File.Exists(path))
+            {
+                uint mods;
+                int vk;
+                string[] fields = File.ReadAllText(path).Trim().Split(',');
+                if (fields.Length == 2 && UInt32.TryParse(fields[0], out mods) && (mods & ~15u) == 0 && (mods & 11) != 0 &&
+                    Int32.TryParse(fields[1], out vk))
+                    foreach (Keys key in Choices()) if ((int)key == vk) return new Shortcut(mods, key);
+            }
+            return new Shortcut(2, PhysicalGrave);
+        }
+
+        public void Save(string path)
+        {
+            string temp = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+            try
+            {
+                File.WriteAllText(temp, Modifiers.ToString(CultureInfo.InvariantCulture) + "," + ((int)Key).ToString(CultureInfo.InvariantCulture));
+                if (File.Exists(path)) File.Replace(temp, path, null); else File.Move(temp, path);
+            }
+            finally { if (File.Exists(temp)) File.Delete(temp); }
+        }
+
+        public override string ToString()
+        {
+            return ((Modifiers & 2) != 0 ? "Ctrl+" : "") + ((Modifiers & 1) != 0 ? "Alt+" : "") +
+                   ((Modifiers & 4) != 0 ? "Shift+" : "") + ((Modifiers & 8) != 0 ? "Win+" : "") + new KeyItem(Key);
+        }
+
+        internal sealed class KeyItem
+        {
+            public readonly Keys Key;
+            public KeyItem(Keys key) { Key = key; }
+            public override string ToString()
+            {
+                if (Key >= Keys.D0 && Key <= Keys.D9) return ((int)(Key - Keys.D0)).ToString(CultureInfo.InvariantCulture);
+                uint scan = Native.MapVirtualKey((uint)Key, 0);
+                var buffer = new System.Text.StringBuilder(64);
+                return scan != 0 && Native.GetKeyNameText((int)(scan << 16), buffer, buffer.Capacity) != 0
+                    ? buffer.ToString() : Key.ToString();
+            }
+        }
+    }
+
+    internal sealed class Listener : NativeWindow
+    {
+        private readonly Action changed;
+        private readonly Action<int> hotKey;
+        public Listener(Action changed, Action<int> hotKey)
+        {
+            this.changed = changed;
+            this.hotKey = hotKey;
+            CreateHandle(new CreateParams { Caption = "ClipboardShelf.Listener", Parent = new IntPtr(-3) });
+        }
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == 0x031D) changed(); // WM_CLIPBOARDUPDATE
+            else if (m.Msg == 0x0312) hotKey(m.WParam.ToInt32()); // WM_HOTKEY
+            else base.WndProc(ref m);
+        }
+    }
+
+    internal static class ClipboardReader
+    {
+        internal const string OwnFormat = "ClipboardShelf.RestoredText";
+        private static readonly uint[] excluded = Formats(OwnFormat, "ExcludeClipboardContentFromMonitorProcessing",
+            "Clipboard Viewer Ignore", "application/x-kde-passwordManagerHint", "PNG", "image/png", "image/jpeg",
+            "JFIF", "FileGroupDescriptor", "FileGroupDescriptorW");
+        private static readonly uint historyAllowed = Native.RegisterClipboardFormat("CanIncludeInClipboardHistory");
+
+        private static uint[] Formats(params string[] names)
+        {
+            return Array.ConvertAll(names, delegate(string name) { return Native.RegisterClipboardFormat(name); });
+        }
+
+        private static bool Disallowed(uint format)
+        {
+            if (!Native.IsClipboardFormatAvailable(format)) return false;
+            IntPtr data = Native.GetClipboardData(format);
+            if (data == IntPtr.Zero || Native.GlobalSize(data).ToUInt64() < 4) return true;
+            IntPtr pointer = Native.GlobalLock(data);
+            if (pointer == IntPtr.Zero) return true;
+            try { return Marshal.ReadInt32(pointer) == 0; }
+            finally { Native.GlobalUnlock(data); }
+        }
+
+        internal static uint ConfirmedWrite(IntPtr owner, byte[] nonce)
+        {
+            // Prove ownership of this exact write under the clipboard lock, including any later
+            // sequence change caused by delayed rendering. Never read the text to verify equality.
+            if (!Native.OpenClipboard(owner)) return 0;
+            try
+            {
+                uint format = Native.RegisterClipboardFormat(OwnFormat);
+                IntPtr data = Native.GetClipboardData(format);
+                if (data == IntPtr.Zero || Native.GlobalSize(data).ToUInt64() < (ulong)nonce.Length) return 0;
+                IntPtr pointer = Native.GlobalLock(data);
+                if (pointer == IntPtr.Zero) return 0;
+                try
+                {
+                    for (int i = 0; i < nonce.Length; ++i)
+                        if (Marshal.ReadByte(pointer, i) != nonce[i]) return 0;
+                    return Native.GetClipboardSequenceNumber();
+                }
+                finally { Native.GlobalUnlock(data); }
+            }
+            finally { Native.CloseClipboard(); }
+        }
+
+        internal static bool TryRead(IntPtr owner, uint lastSequence, out uint sequence, out string text)
+        {
+            sequence = lastSequence;
+            text = null;
+            if (!Native.OpenClipboard(owner)) return false;
+            try
+            {
+                sequence = Native.GetClipboardSequenceNumber();
+                if (sequence == lastSequence) return true;
+                if (!Native.IsClipboardFormatAvailable(13) || Native.IsClipboardFormatAvailable(15) ||
+                    Native.IsClipboardFormatAvailable(2) || Native.IsClipboardFormatAvailable(8) ||
+                    Native.IsClipboardFormatAvailable(17) || Native.IsClipboardFormatAvailable(3) ||
+                    Native.IsClipboardFormatAvailable(14)) return true; // Files, bitmaps and metafiles.
+                foreach (uint format in excluded)
+                    if (Native.IsClipboardFormatAvailable(format)) return true;
+                if (Disallowed(historyAllowed)) return true;
+                IntPtr data = Native.GetClipboardData(13);
+                if (data == IntPtr.Zero) return false;
+                ulong chars = Native.GlobalSize(data).ToUInt64() / 2;
+                if (chars == 0 || chars > Int32.MaxValue) return true;
+                IntPtr pointer = Native.GlobalLock(data);
+                if (pointer == IntPtr.Zero) return false;
+                try
+                {
+                    string buffer = Marshal.PtrToStringUni(pointer, (int)chars);
+                    int end = buffer.IndexOf('\0');
+                    text = end < 0 ? buffer : buffer.Substring(0, end);
+                }
+                finally { Native.GlobalUnlock(data); }
+                // Delayed rendering can advance the sequence while holding the clipboard lock.
+                sequence = Native.GetClipboardSequenceNumber();
+                return true;
+            }
+            finally { Native.CloseClipboard(); }
+        }
+    }
+
+    internal static class Native
+    {
+        [DllImport("user32.dll", SetLastError = true)] internal static extern bool AddClipboardFormatListener(IntPtr window);
+        [DllImport("user32.dll")] internal static extern bool RemoveClipboardFormatListener(IntPtr window);
+        [DllImport("user32.dll")] internal static extern uint GetClipboardSequenceNumber();
+        [DllImport("user32.dll")] internal static extern bool OpenClipboard(IntPtr owner);
+        [DllImport("user32.dll")] internal static extern bool CloseClipboard();
+        [DllImport("user32.dll")] internal static extern bool IsClipboardFormatAvailable(uint format);
+        [DllImport("user32.dll")] internal static extern IntPtr GetClipboardData(uint format);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] internal static extern uint RegisterClipboardFormat(string name);
+        [DllImport("kernel32.dll")] internal static extern UIntPtr GlobalSize(IntPtr handle);
+        [DllImport("kernel32.dll")] internal static extern IntPtr GlobalLock(IntPtr handle);
+        [DllImport("kernel32.dll")] internal static extern bool GlobalUnlock(IntPtr handle);
+        [DllImport("user32.dll")] internal static extern bool RegisterHotKey(IntPtr window, int id, uint modifiers, uint key);
+        [DllImport("user32.dll")] internal static extern bool UnregisterHotKey(IntPtr window, int id);
+        [DllImport("user32.dll")] internal static extern IntPtr GetForegroundWindow();
+        [DllImport("user32.dll")] internal static extern bool SetForegroundWindow(IntPtr window);
+        [DllImport("user32.dll")] internal static extern bool IsWindow(IntPtr window);
+        [DllImport("user32.dll")] internal static extern uint GetWindowThreadProcessId(IntPtr window, out uint id);
+        [DllImport("kernel32.dll")] internal static extern uint GetCurrentProcessId();
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] internal static extern uint MapVirtualKey(uint code, uint mapType);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] internal static extern int GetKeyNameText(int code, System.Text.StringBuilder name, int length);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassName(IntPtr window, System.Text.StringBuilder name, int length);
+
+        internal static bool IsTaskbar(IntPtr window)
+        {
+            var name = new System.Text.StringBuilder(80);
+            GetClassName(window, name, name.Capacity);
+            return name.ToString() == "Shell_TrayWnd" || name.ToString() == "Shell_SecondaryTrayWnd";
+        }
+    }
+}
