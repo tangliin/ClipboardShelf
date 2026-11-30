@@ -30,11 +30,16 @@ final class ClipPreview: NSObject {
             let details = urls.map { "\($0.lastPathComponent)\n\($0.path)" }.joined(separator: "\n\n")
             showText(details, query: query, title: "文件预览 · \(urls.count) 项", from: parent)
         case .image(let image):
-            let view = NSImageView()
+            // NSImageView advertises the bitmap's natural width as its intrinsic size.
+            // A flexible viewport keeps large images inside the parent window's preview sheet.
+            let viewport = NSView()
+            let view = NSImageView(frame: viewport.bounds)
+            view.autoresizingMask = [.width, .height]
             view.image = try image.previewImage()
-            view.imageScaling = .scaleProportionallyUpOrDown
+            view.imageScaling = .scaleProportionallyDown
             view.setAccessibilityLabel(image.label)
-            present(title: image.label.replacingOccurrences(of: "\n", with: " · "), body: view,
+            viewport.addSubview(view)
+            present(title: image.label.replacingOccurrences(of: "\n", with: " · "), body: viewport,
                     firstResponder: nil, from: parent)
         }
     }
