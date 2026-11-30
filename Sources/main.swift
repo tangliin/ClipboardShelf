@@ -57,7 +57,7 @@ private final class ShelfApp: NSObject, NSApplicationDelegate {
         }, getDays: { [unowned self] in retentionDays }, setDays: { [unowned self] days in
             try prune(days: days)
             prefs.set(days, forKey: "RetentionDays")
-        }, loadContent: { [unowned self] in try store.content(for: $0) })
+        }, loadContent: store.content, loadThumbnail: store.thumbnail)
         makeMenuBar()
         let didRegister = registerShortcut(selectedChord)
         Logger(subsystem: "local.clipboardshelf.mac", category: "shortcut").notice("Global shortcut registered: \(didRegister, privacy: .public)")

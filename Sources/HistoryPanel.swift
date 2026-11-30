@@ -68,6 +68,7 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
     private let setFavorite: (Int64, Bool, String) throws -> Void
     private let preview = ClipPreview()
     private let loadContent: (Clip) throws -> ClipContent
+    private let thumbnails: HistoryThumbnails?
     private let scope = NSSegmentedControl(labels: ["全部记录", "收藏夹"], trackingMode: .selectOne, target: nil, action: nil)
     private let periods = NSPopUpButton()
     private let kinds = NSPopUpButton()
@@ -128,7 +129,9 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
          setFavorite: @escaping (Int64, Bool, String) throws -> Void,
          getDays: @escaping () -> Int,
          setDays: @escaping (Int) throws -> Void,
-         loadContent: @escaping (Clip) throws -> ClipContent = { .text($0.text) }) {
+         loadContent: @escaping (Clip) throws -> ClipContent = { .text($0.text) },
+         loadThumbnail: HistoryThumbnails.Load? = nil) {
+        self.thumbnails = loadThumbnail.map(HistoryThumbnails.init)
         self.loadContent = loadContent
         self.search = search
         self.choose = choose
@@ -214,6 +217,9 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
         if let nested = settingsSheet.attachedSheet { settingsSheet.endSheet(nested, returnCode: .cancel) }
         if settingsSheet.sheetParent === window { window.endSheet(settingsSheet) }
         preview.dismiss()
+        table.enumerateAvailableRowViews { rowView, _ in
+            (rowView.view(atColumn: 0) as? HistoryResultView)?.unbindThumbnail()
+        }
         window.orderOut(nil)
     }
 
@@ -741,12 +747,17 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
         cell.identifier = identifier
         let clip = clips[row]
         cell.display(rowTerms.row(text: clip.text, alias: clip.favoriteName), favorite: clip.isFavorite,
-                     date: dateFormatter.string(from: clip.copiedAt), number: row < 9 ? row + 1 : nil, symbol: clip.kind.symbol)
+                     date: dateFormatter.string(from: clip.copiedAt), number: row < 9 ? row + 1 : nil, symbol: clip.kind.symbol,
+                     imageID: clip.kind == .image ? clip.id : nil, thumbnails: thumbnails)
         return cell
     }
 
     func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
         HistoryResultRowView()
+    }
+
+    func tableView(_ tableView: NSTableView, didRemove rowView: NSTableRowView, forRow row: Int) {
+        (rowView.view(atColumn: 0) as? HistoryResultView)?.unbindThumbnail()
     }
 
     func tableViewSelectionDidChange(_ notification: Notification) {

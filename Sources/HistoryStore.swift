@@ -1,3 +1,4 @@
+import CoreGraphics
 import CryptoKit
 import Darwin
 import Foundation
@@ -72,10 +73,12 @@ private enum HistoryError: LocalizedError {
 }
 
 final class HistoryStore {
+    private let url: URL
     private let database: OpaquePointer
     private let lock = NSLock()
 
     init(url: URL) throws {
+        self.url = url
         let directory = url.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
                                                 attributes: [.posixPermissions: 0o700])
@@ -237,6 +240,28 @@ final class HistoryStore {
             try bind(bytes, to: stmt, at: 5)
             try finish(stmt)
         }
+    }
+
+    // A thumbnail read owns a short-lived read-only SQLite handle; it never holds
+    // the main history connection's lock while reading a BLOB or decoding an image.
+    func thumbnail(id: Int64) -> CGImage? {
+        func readImageData() -> Data? {
+            var db: OpaquePointer?
+            let result = sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nil)
+            defer { sqlite3_close(db) }
+            guard result == SQLITE_OK, let db else { return nil }
+            sqlite3_busy_timeout(db, 500)
+            var stmt: OpaquePointer?
+            let query = "SELECT payload FROM clips WHERE id=? AND kind=2 AND length(payload) BETWEEN 1 AND ?;"
+            defer { sqlite3_finalize(stmt) }
+            guard sqlite3_prepare_v2(db, query, -1, &stmt, nil) == SQLITE_OK,
+                  sqlite3_bind_int64(stmt, 1, id) == SQLITE_OK,
+                  sqlite3_bind_int(stmt, 2, Int32(ClipImage.maximumBytes)) == SQLITE_OK,
+                  sqlite3_step(stmt) == SQLITE_ROW,
+                  let bytes = sqlite3_column_blob(stmt, 0) else { return nil }
+            return Data(bytes: bytes, count: Int(sqlite3_column_bytes(stmt, 0)))
+        }
+        return readImageData().flatMap(ClipImage.rowThumbnail)
     }
 
     func content(for clip: Clip) throws -> ClipContent {
