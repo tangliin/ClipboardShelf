@@ -1,3 +1,4 @@
+import CryptoKit
 import Darwin
 import Foundation
 import SQLite3
@@ -8,10 +9,29 @@ struct Clip {
     let copiedAt: Date
     let isFavorite: Bool
     let favoriteName: String
+    let kind: ClipKind
+
+    init(id: Int64, text: String, copiedAt: Date, isFavorite: Bool, favoriteName: String, kind: ClipKind = .text) {
+        self.id = id
+        self.text = text
+        self.copiedAt = copiedAt
+        self.isFavorite = isFavorite
+        self.favoriteName = favoriteName
+        self.kind = kind
+    }
 }
 
-enum ClipKind {
-    case all, text, link
+enum ClipKind: Int32 {
+    case all = -1, text = 0, link = 1, image = 2, files = 3
+
+    var symbol: String {
+        switch self {
+        case .image: return "photo"
+        case .files: return "folder"
+        case .link: return "link"
+        default: return "doc.plaintext"
+        }
+    }
 
     // Recognize a whole web address. Prose containing a URL remains a text clip.
     fileprivate static func isLink(_ text: String) -> Bool {
@@ -82,7 +102,7 @@ final class HistoryStore {
                 guard result == SQLITE_ROW else { throw HistoryError.storage(result) }
                 return sqlite3_column_int(stmt, 0)
             }
-            guard (0...2).contains(version) else { throw HistoryError.format }
+            guard (0...3).contains(version) else { throw HistoryError.format }
             if version == 0 {
                 try execute("""
                     CREATE TABLE IF NOT EXISTS clips (
@@ -93,6 +113,7 @@ final class HistoryStore {
                     """)
             }
             if version < 2 { try migrateToVersion2() }
+            if version < 3 { try migrateToVersion3() }
             try execute("COMMIT;")
         } catch {
             try? execute("ROLLBACK;")
@@ -160,10 +181,90 @@ final class HistoryStore {
             """)
     }
 
+    private func migrateToVersion3() throws {
+        // The old UNIQUE(text) would merge a file/image caption with unrelated text.
+        // Preserve even previously allocated and deleted IDs across the table rebuild.
+        try execute("""
+            CREATE TABLE clips_v3 (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, text TEXT NOT NULL,
+                copied_at REAL NOT NULL, is_favorite INTEGER NOT NULL DEFAULT 0,
+                favorite_name TEXT NOT NULL DEFAULT '', kind INTEGER NOT NULL CHECK(kind BETWEEN 0 AND 3),
+                media_hash BLOB, payload BLOB,
+                CHECK((kind < 2 AND media_hash IS NULL AND payload IS NULL) OR
+                      (kind >= 2 AND length(media_hash) = 32 AND payload IS NOT NULL))
+            );
+            INSERT INTO clips_v3(id,text,copied_at,is_favorite,favorite_name,kind)
+                SELECT id,text,copied_at,is_favorite,favorite_name,is_link FROM clips;
+            UPDATE sqlite_sequence SET seq = MAX(seq, COALESCE((SELECT seq FROM sqlite_sequence WHERE name='clips'),0))
+                WHERE name='clips_v3';
+            DROP TABLE clips;
+            ALTER TABLE clips_v3 RENAME TO clips;
+            CREATE UNIQUE INDEX clips_text_unique ON clips(text) WHERE kind < 2;
+            CREATE UNIQUE INDEX clips_media_unique ON clips(kind,media_hash) WHERE kind >= 2;
+            CREATE INDEX clips_by_favorite_date ON clips(is_favorite DESC,copied_at DESC,id DESC);
+            CREATE INDEX clips_by_type_favorite_date ON clips(kind,is_favorite DESC,copied_at DESC,id DESC);
+            PRAGMA user_version = 3;
+            """)
+    }
+
+    func record(_ content: ClipContent, at date: Date) throws {
+        let label: String
+        let kind: ClipKind
+        let bytes: Data
+        switch content {
+        case .text(let text): return try record(text, at: date)
+        case .image(let image):
+            label = image.label
+            kind = .image
+            bytes = image.data
+        case .files(let urls):
+            let files = try ClipContent.validFiles(urls)
+            label = ClipContent.fileLabel(files)
+            kind = .files
+            bytes = try JSONEncoder().encode(files.map(\.absoluteString))
+            guard bytes.count <= ClipImage.maximumBytes else { throw ClipContentError.invalidFiles }
+        }
+        let hash = Data(SHA256.hash(data: bytes))
+        try statement("""
+            INSERT INTO clips(text,copied_at,kind,media_hash,payload) VALUES(?,?,?,?,?)
+            ON CONFLICT(kind,media_hash) WHERE kind >= 2
+              DO UPDATE SET copied_at = MAX(clips.copied_at,excluded.copied_at);
+            """) { stmt in
+            try bind(label, to: stmt, at: 1)
+            try check(sqlite3_bind_double(stmt, 2, date.timeIntervalSince1970))
+            try check(sqlite3_bind_int(stmt, 3, kind.rawValue))
+            try bind(hash, to: stmt, at: 4)
+            try bind(bytes, to: stmt, at: 5)
+            try finish(stmt)
+        }
+    }
+
+    func content(for clip: Clip) throws -> ClipContent {
+        if clip.kind == .text || clip.kind == .link { return .text(clip.text) }
+        let bytes: Data = try statement("SELECT payload FROM clips WHERE id=? AND kind=?;") { stmt in
+            try check(sqlite3_bind_int64(stmt, 1, clip.id))
+            try check(sqlite3_bind_int(stmt, 2, clip.kind.rawValue))
+            let result = sqlite3_step(stmt)
+            if result == SQLITE_DONE { throw ClipContentError.missingRecord }
+            guard result == SQLITE_ROW else { throw HistoryError.storage(result) }
+            let size = Int(sqlite3_column_bytes(stmt, 0))
+            guard (1...ClipImage.maximumBytes).contains(size),
+                  let raw = sqlite3_column_blob(stmt, 0) else { throw HistoryError.format }
+            return Data(bytes: raw, count: size)
+        }
+        if clip.kind == .image { return .image(try ClipImage(data: bytes)) }
+        let names = try JSONDecoder().decode([String].self, from: bytes)
+        let urls = try names.map { name -> URL in
+            guard let url = URL(string: name) else { throw ClipContentError.invalidFiles }
+            return url
+        }
+        return .files(try ClipContent.validFiles(urls))
+    }
+
     func record(_ text: String, at date: Date) throws {
         try statement("""
-            INSERT INTO clips(text, copied_at, is_link) VALUES (?, ?, ?)
-            ON CONFLICT(text) DO UPDATE SET copied_at = MAX(clips.copied_at, excluded.copied_at);
+            INSERT INTO clips(text, copied_at, kind) VALUES (?, ?, ?)
+            ON CONFLICT(text) WHERE kind < 2 DO UPDATE SET copied_at = MAX(clips.copied_at, excluded.copied_at);
             """) { stmt in
             try bind(text, to: stmt, at: 1)
             try check(sqlite3_bind_double(stmt, 2, date.timeIntervalSince1970))
@@ -184,14 +285,10 @@ final class HistoryStore {
         if filter.start != nil { conditions.append("copied_at >= ?4") }
         if filter.end != nil { conditions.append("copied_at < ?5") }
         if filter.favoritesOnly { conditions.append("is_favorite = 1") }
-        switch filter.kind {
-        case .all: break
-        case .text: conditions.append("is_link = 0")
-        case .link: conditions.append("is_link = 1")
-        }
+        if filter.kind != .all { conditions.append("kind = ?6") }
         let whereClause = conditions.isEmpty ? "" : " WHERE " + conditions.joined(separator: " AND ")
         return try statement("""
-            SELECT id, text, copied_at, is_favorite, favorite_name FROM clips\(whereClause)
+            SELECT id, text, copied_at, is_favorite, favorite_name, kind FROM clips\(whereClause)
             ORDER BY is_favorite DESC, copied_at DESC, id DESC LIMIT ?1 OFFSET ?2;
             """) { stmt in
             try check(sqlite3_bind_int64(stmt, 1, Int64(limit)))
@@ -199,16 +296,18 @@ final class HistoryStore {
             if hasTerms { try bind(query, to: stmt, at: 3) }
             if let start = filter.start { try check(sqlite3_bind_double(stmt, 4, start.timeIntervalSince1970)) }
             if let end = filter.end { try check(sqlite3_bind_double(stmt, 5, end.timeIntervalSince1970)) }
+            if filter.kind != .all { try check(sqlite3_bind_int(stmt, 6, filter.kind.rawValue)) }
             var clips: [Clip] = []
             while true {
                 let result = sqlite3_step(stmt)
                 if result == SQLITE_DONE { return clips }
                 guard result == SQLITE_ROW else { throw HistoryError.storage(result) }
+                guard let kind = ClipKind(rawValue: sqlite3_column_int(stmt, 5)), kind != .all else { throw HistoryError.format }
                 clips.append(Clip(id: sqlite3_column_int64(stmt, 0),
                                   text: try readText(stmt, column: 1),
                                   copiedAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 2)),
                                   isFavorite: sqlite3_column_int(stmt, 3) != 0,
-                                  favoriteName: try readText(stmt, column: 4)))
+                                  favoriteName: try readText(stmt, column: 4), kind: kind))
             }
         }
     }
@@ -245,6 +344,13 @@ final class HistoryStore {
         guard let stmt else { throw HistoryError.format }
         defer { sqlite3_finalize(stmt) }
         return try perform(stmt)
+    }
+
+    private func bind(_ data: Data, to stmt: OpaquePointer, at index: Int32) throws {
+        let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+        try data.withUnsafeBytes { bytes in
+            try check(sqlite3_bind_blob64(stmt, index, bytes.baseAddress, UInt64(bytes.count), transient))
+        }
     }
 
     private func bind(_ text: String, to stmt: OpaquePointer, at index: Int32) throws {

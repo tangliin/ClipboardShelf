@@ -1,6 +1,8 @@
 using System;
 using System.Diagnostics;
 using System.Drawing;
+using System.Drawing.Imaging;
+using System.Collections.Specialized;
 using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
@@ -15,6 +17,7 @@ namespace ClipboardShelf
     {
         private const string Sample = "ClipboardShelf 原生桌面验证 1.3";
         private const int Prepare = 0x8001, State = 0x8002, GrantForeground = 0x8003, Stop = 0x8004;
+        private const int InspectImage = 0x8005, InspectFiles = 0x8006;
         private const int FirstFocused = 1, SecondFocused = 2, SecretFocused = 4, ExactPaste = 8, Empty = 16;
         private static volatile string stage = "startup";
 
@@ -91,6 +94,31 @@ namespace ClipboardShelf
                     if (fields[0].TextLength == 0 && fields[1].TextLength == 0 && fields[2].TextLength == 0) state |= Empty;
                     m.Result = new IntPtr(state);
                 }
+                else if (m.Msg == InspectImage)
+                {
+                    try
+                    {
+                        // This is a second process consuming standard clipboard formats, with no history store.
+                        using (Image image = Clipboard.GetImage())
+                        using (var png = Clipboard.GetData("PNG") as MemoryStream)
+                        using (var bitmap = png == null ? null : new Bitmap(png))
+                            m.Result = image != null && image.Width == 3 && image.Height == 2 && bitmap != null &&
+                                bitmap.GetPixel(1,0).ToArgb() == Color.FromArgb(95,176,64,43).ToArgb() ? new IntPtr(1) : IntPtr.Zero;
+                    }
+                    catch (Exception) { m.Result = IntPtr.Zero; }
+                }
+                else if (m.Msg == InspectFiles)
+                {
+                    try
+                    {
+                        var files = Clipboard.GetFileDropList();
+                        using (var effect = Clipboard.GetData("Preferred DropEffect") as MemoryStream)
+                            m.Result = files.Count == 2 && Path.GetFileName(files[0]) == "先.txt" &&
+                                Path.GetFileName(files[1]) == "后目录" && effect != null && effect.Length >= 4 &&
+                                BitConverter.ToUInt32(effect.ToArray(),0) == 1 ? new IntPtr(1) : IntPtr.Zero;
+                    }
+                    catch (Exception) { m.Result = IntPtr.Zero; }
+                }
                 else if (m.Msg == GrantForeground) m.Result = AllowSetForegroundWindow(coordinator) ? new IntPtr(1) : IntPtr.Zero;
                 else if (m.Msg == Stop) { BeginInvoke(new Action(Close)); m.Result = new IntPtr(1); }
                 else base.WndProc(ref m);
@@ -124,6 +152,8 @@ namespace ClipboardShelf
 
                         stage = "clipboard capture and privacy";
                         CheckClipboard(owner);
+                        stage = "native image and full file group clipboard round trips";
+                        CheckMediaClipboard(owner,source,temp);
                         stage = "default physical hotkey registration";
                         var key = Shortcut.Read(Path.Combine(temp, "no-saved-shortcut"));
                         uint mapped = Native.MapVirtualKey(0x29, 3);
@@ -229,6 +259,166 @@ namespace ClipboardShelf
                 "restored text was recorded a second time");
         }
 
+        private static CapturedItem CaptureStable(IntPtr owner, uint previous)
+        {
+            CapturedItem result = null;
+            uint revision;
+            WaitFor(delegate { return ClipboardReader.TryReadItem(owner,previous,out revision,out result) && revision != previous; },
+                "clipboard did not stabilize",2000);
+            return result;
+        }
+
+        private static byte[] RawFormat(IntPtr owner, uint format)
+        {
+            if (!Native.OpenClipboard(owner)) return null;
+            try
+            {
+                IntPtr handle = Native.GetClipboardData(format);
+                if (handle == IntPtr.Zero) return null;
+                ulong count = Native.GlobalSize(handle).ToUInt64();
+                if (count == 0 || count > 1000000) return null;
+                IntPtr pointer = Native.GlobalLock(handle);
+                if (pointer == IntPtr.Zero) return null;
+                try { var bytes = new byte[(int)count]; Marshal.Copy(pointer,bytes,0,bytes.Length); return bytes; }
+                finally { Native.GlobalUnlock(handle); }
+            }
+            finally { Native.CloseClipboard(); }
+        }
+
+        private static void CheckMediaClipboard(IntPtr owner, IntPtr consumer, string temp)
+        {
+            var store = new HistoryStore(Path.Combine(temp,"media-test"));
+            byte[] bytes;
+            using (var bitmap = new Bitmap(3,2,PixelFormat.Format32bppArgb))
+            using (var stream = new MemoryStream())
+            {
+                bitmap.SetPixel(1,0,Color.FromArgb(95,176,64,43));
+                bitmap.SetPixel(2,1,Color.FromArgb(255,91,43,210));
+                bitmap.Save(stream,ImageFormat.Png);
+                bytes = stream.ToArray();
+            }
+            uint before = Native.GetClipboardSequenceNumber();
+            var foreign = new DataObject();
+            using (var png = new MemoryStream(bytes))
+            {
+                foreign.SetData("PNG",false,png);
+                foreign.SetText("网页图像的替代文字");
+                Clipboard.SetDataObject(foreign,true);
+            }
+            var captured = CaptureStable(owner,before);
+            Need(captured != null && captured.Png != null && captured.Text == null,"native PNG capture takes priority over alt text");
+            captured.Save(store);
+            Clip image = store.Search("",null,null,false,3)[0];
+            before = Native.GetClipboardSequenceNumber();
+            byte[] marker = MediaClipboard.Write(store,image);
+            Need(ClipboardReader.ConfirmedWrite(owner,marker) != 0 && CaptureStable(owner,before) == null,"own image suppression");
+            Need(Call(consumer,InspectImage) == 1,"independent GetImage/registered PNG consumer: dimensions and exact alpha");
+            byte[] v5 = RawFormat(owner,17);
+            Need(v5 != null && BitConverter.ToInt32(v5,0) == 124 && BitConverter.ToInt32(v5,8) == -2 &&
+                 BitConverter.ToUInt32(v5,52) == 0xff000000 && v5[128] == 43 && v5[129] == 64 && v5[130] == 176 && v5[131] == 95,
+                 "native DIBV5 BGRA, top-down order and explicit alpha mask");
+
+            // Foreign 24-bit bottom-up CF_DIB plus a broken preferred PNG. Row padding is intentional.
+            var dib = new byte[48];
+            Buffer.BlockCopy(BitConverter.GetBytes(40),0,dib,0,4);
+            Buffer.BlockCopy(BitConverter.GetBytes(1),0,dib,4,4);
+            Buffer.BlockCopy(BitConverter.GetBytes(2),0,dib,8,4);
+            dib[12]=1; dib[14]=24; dib[40]=91; dib[41]=32; dib[42]=33; dib[44]=11; dib[45]=66; dib[46]=122;
+            before = Native.GetClipboardSequenceNumber();
+            PublishNative(owner,Native.RegisterClipboardFormat("PNG"),new byte[] { 1 },8,dib);
+            captured = CaptureStable(owner,before);
+            Need(captured != null && captured.Png != null,"DIB fallback");
+            using (var input = new MemoryStream(captured.Png))
+            using (var bmp = new Bitmap(input))
+                Need(bmp.GetPixel(0,0).ToArgb() == Color.FromArgb(255,122,66,11).ToArgb(),"DIB BGR conversion and orientation");
+
+            // Invalid dimensions must not leak an accompanying alt-text record; privacy markers win even with valid PNG.
+            foreach (bool privacy in new bool[] { false,true })
+            {
+                before = Native.GetClipboardSequenceNumber();
+                byte[] encoded = (byte[])bytes.Clone();
+                if (!privacy) encoded[16] = 64;
+                var skipped = new DataObject();
+                using (var png = new MemoryStream(encoded))
+                using (var disallow = new MemoryStream(new byte[4]))
+                {
+                    skipped.SetData("PNG",false,png);
+                    skipped.SetText("不得记录标签");
+                    if (privacy) skipped.SetData("CanIncludeInClipboardHistory",false,disallow);
+                    Clipboard.SetDataObject(skipped,true);
+                }
+                Need(CaptureStable(owner,before) == null,"invalid/private image stayed out of history");
+            }
+
+            // A partially invalid shell list and a text summary must not yield either a partial list or text.
+            byte[] names = System.Text.Encoding.Unicode.GetBytes(@"C:\synthetic.txt" + "\0relative.txt\0\0");
+            var invalidDrop = new byte[20 + names.Length];
+            invalidDrop[0] = 20; invalidDrop[16] = 1;
+            Buffer.BlockCopy(names,0,invalidDrop,20,names.Length);
+            before = Native.GetClipboardSequenceNumber();
+            PublishNative(owner,15,invalidDrop,13,System.Text.Encoding.Unicode.GetBytes("摘要\0"));
+            Need(CaptureStable(owner,before) == null,"invalid member never falls back to a partial group or its text");
+            string file = Path.Combine(temp,"先.txt"), folder = Path.Combine(temp,"后目录");
+            File.WriteAllText(file,"fixture"); Directory.CreateDirectory(folder);
+            var paths = new StringCollection(); paths.Add(file); paths.Add(folder);
+            before = Native.GetClipboardSequenceNumber();
+            var copied = new DataObject(); copied.SetFileDropList(paths);
+            using (var move = new MemoryStream(BitConverter.GetBytes(2)))
+            {
+                copied.SetData("Preferred DropEffect",false,move);
+                Clipboard.SetDataObject(copied,true);
+            }
+            captured = CaptureStable(owner,before);
+            Need(captured != null && captured.Paths != null && captured.Paths.Length == 2 &&
+                 captured.Paths[0] == file && captured.Paths[1] == folder,"complete ordered CF_HDROP capture");
+            captured.Save(store);
+            Clip files = store.Search("",null,null,false,4)[0];
+            before = Native.GetClipboardSequenceNumber();
+            marker = MediaClipboard.Write(store,files);
+            Need(Call(consumer,InspectFiles) == 1 && Native.IsClipboardFormatAvailable(15),"second process received ordered CF_HDROP and COPY only");
+            Need(ClipboardReader.ConfirmedWrite(owner,marker) != 0 && CaptureStable(owner,before) == null,"own file group suppression");
+            Clipboard.SetText("保留此剪贴板");
+            before = Native.GetClipboardSequenceNumber();
+            Directory.Move(folder,Path.Combine(temp,"移走"));
+            bool refused = false;
+            try { MediaClipboard.Write(store,files); } catch (FileNotFoundException) { refused = true; }
+            Need(refused && Native.GetClipboardSequenceNumber() == before && Clipboard.GetText() == "保留此剪贴板",
+                "one missing path aborts the group before any clipboard change");
+        }
+
+        // Native foreign-producer fixtures, used exclusively on the disposable Windows CI desktop.
+        private static void PublishNative(IntPtr owner, uint format1, byte[] data1, uint format2, byte[] data2)
+        {
+            Need(Native.OpenClipboard(owner),"open fixture clipboard");
+            try
+            {
+                Need(EmptyClipboard(),"empty fixture clipboard");
+                PutNative(format1,data1); PutNative(format2,data2);
+            }
+            finally { Native.CloseClipboard(); }
+        }
+
+        private static void PutNative(uint format, byte[] value)
+        {
+            IntPtr handle = GlobalAlloc(2,new UIntPtr((uint)value.Length));
+            Need(handle != IntPtr.Zero,"allocate native clipboard fixture");
+            try
+            {
+                IntPtr pointer = Native.GlobalLock(handle);
+                Need(pointer != IntPtr.Zero,"lock fixture");
+                try { Marshal.Copy(value,0,pointer,value.Length); }
+                finally { Native.GlobalUnlock(handle); }
+                Need(SetClipboardData(format,handle) != IntPtr.Zero,"set native fixture format");
+                handle = IntPtr.Zero; // System owns it now.
+            }
+            finally { if (handle != IntPtr.Zero) GlobalFree(handle); }
+        }
+
+        [DllImport("kernel32.dll")] private static extern IntPtr GlobalAlloc(uint flags, UIntPtr bytes);
+        [DllImport("kernel32.dll")] private static extern IntPtr GlobalFree(IntPtr handle);
+        [DllImport("user32.dll")] private static extern bool EmptyClipboard();
+        [DllImport("user32.dll")] private static extern IntPtr SetClipboardData(uint format, IntPtr handle);
+
         private static uint WriteMarked(IntPtr owner)
         {
             byte[] nonce = Guid.NewGuid().ToByteArray();
@@ -248,7 +438,7 @@ namespace ClipboardShelf
         {
             UIntPtr result;
             Need(SendMessageTimeout(window, (uint)message, new IntPtr(arg), new IntPtr(detail), 0x22,
-                900, out result) != IntPtr.Zero, "target window failed to answer test coordination message " + message);
+                message == InspectImage || message == InspectFiles ? 3500u : 900u, out result) != IntPtr.Zero, "target window failed to answer test coordination message " + message);
             return (int)result.ToUInt32();
         }
 

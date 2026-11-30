@@ -1,14 +1,14 @@
-### 拾贴 1.4 · 找回那句话
+### 拾贴 1.5 · 找回复制过的图片和文件
 
-- **搜索结果显示命中片段。** 输入“发票”，长记录里包含这个词的片段会直接出现在列表里。关键词在原文和收藏名中都会标亮，按空格可预览全文。
-- **前九条结果支持数字快选。** Mac 按 ⌘1 至 ⌘9，Windows 按 Ctrl+1 至 Ctrl+9，直接取用当前搜索或筛选结果中的对应记录。默认复制整条原文，开启自动粘贴后可粘回原输入框。
-- **主面板留给搜索。** 标题、摘要、复制时间和数字提示放在同一行记录中，快捷键、保留天数和自动粘贴集中在「设置」。旧版历史、收藏和个人设置会沿用。
+- **图片可以直接粘贴。** 将截图或编辑器里的图片复制到剪贴板，可在拾贴按类型找回、空格预览并取用，再到支持图片的应用按 ⌘V 或 Ctrl+V。单张图片支持最多 20 MiB 和 4000 万像素。
+- **多个文件可以整组取回。** 从访达或资源管理器复制文件和文件夹，拾贴会记住这组项目及顺序。按文件名查找或按空格核对清单，再到目标文件夹粘贴。文件记录只占用路径信息，原位置失效时会提示。
+- **沿用已有操作。** 图片、文件均支持收藏、命名、时间筛选和数字快选。文字和链接沿用原有自动粘贴设置。图片与文件由你在目标应用手动粘贴。
 
-| 设备 | 下载文件 | 唤出面板 |
-| --- | --- | --- |
-| macOS 14 及以上，Apple 芯片和 Intel | `ClipboardShelf-1.4-universal.dmg` | ⌘ 加数字 1 左边的键 |
-| Windows 10 / 11 | `ClipboardShelf-1.4-Windows-Setup.exe` 或免安装的 `ClipboardShelf.exe` | Ctrl 加数字 1 左边的键 |
+| 平台 | 安装包 |
+| --- | --- |
+| macOS 14 及以上，Apple 芯片和 Intel | `ClipboardShelf-1.5-universal.dmg` |
+| Windows 10 / 11 | `ClipboardShelf-1.5-Windows-Setup.exe` 或免安装的 `ClipboardShelf.exe` |
 
-两个默认唤出组合都不用按 Shift。升级前请先退出旧版拾贴。Mac 安装包使用临时签名，未经 Apple 公证。Windows 版未作 Authenticode 签名。附件 `SHA256SUMS.txt` 可用于校验下载文件。
+退出旧版后运行安装包即可升级，历史、收藏和设置会沿用。Mac 使用临时签名，未经 Apple 公证。Windows 版未作 Authenticode 签名。附件 `SHA256SUMS.txt` 可用于核验下载文件。
 
-[使用说明](https://github.com/tangliin/ClipboardShelf#readme) · [提建议或报告问题](https://github.com/tangliin/ClipboardShelf/issues)
+[使用说明](https://github.com/tangliin/ClipboardShelf#readme) · [反馈问题或建议](https://github.com/tangliin/ClipboardShelf/issues)

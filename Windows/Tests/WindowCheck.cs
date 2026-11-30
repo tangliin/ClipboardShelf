@@ -40,10 +40,10 @@ namespace ClipboardShelf
                     const string sample = "标题\r\nBeta 在前，最后是 ALPHA。";
                     store.Add(sample);
                     store.Add("another plain entry");
-                    string copied = null;
+                    Clip copied = null;
                     int settingsCount = 0, changes = 0, takes = 0;
                     bool enabled = false, modeAtTake = false, acceptChanges = true;
-                    using (var panel = new HistoryWindow(store, delegate(string value)
+                    using (var panel = new HistoryWindow(store, delegate(Clip value)
                     {
                         copied = value;
                         modeAtTake = enabled;
@@ -108,43 +108,19 @@ namespace ClipboardShelf
                         Key(search, Keys.Tab);
                         Check(list.Focused && list.SelectedIndices.Count == 1, "Tab focuses selected result");
 
-                        Exception previewError = null;
-                        bool foundPreview = false;
-                        using (var timer = new System.Windows.Forms.Timer { Interval = 50 })
+                        InspectPreview(list, "全文预览", delegate(Form dialog)
                         {
-                            timer.Tick += delegate
-                            {
-                                Form dialog = null;
-                                foreach (Form open in Application.OpenForms)
-                                {
-                                    if (open.Text == "全文预览") { dialog = open; break; }
-                                }
-                                if (dialog == null) return;
-                                timer.Stop();
-                                foundPreview = true;
-                                try
-                                {
-                                    var box = Find<RichTextBox>(dialog, c => true);
-                                    Check(box.ReadOnly && box.Text.Contains("最后是 ALPHA。"), "read-only full text");
-                                    Check(box.SelectedText == "Beta", "first match by document position");
-                                    int later = box.Text.IndexOf("ALPHA", StringComparison.Ordinal);
-                                    box.Select(later, 5);
-                                    Check(box.SelectionBackColor.ToArgb() != box.BackColor.ToArgb(), "second term highlighted");
-                                    Key(box, Keys.Escape);
-                                    Check(dialog.DialogResult == DialogResult.Cancel || !dialog.Visible, "Escape closes preview");
-                                }
-                                catch (Exception ex) { previewError = ex; }
-                                finally { if (dialog.Visible && !dialog.IsDisposed) dialog.Close(); }
-                            };
-                            timer.Start();
-                            Key(list, Keys.Space);
-                            timer.Stop();
-                        }
-                        if (previewError != null) throw previewError;
-                        Check(foundPreview && copied == null, "Space opens preview without choosing");
+                            var box = Find<RichTextBox>(dialog, c => true);
+                            Check(box.ReadOnly && box.Text.Contains("最后是 ALPHA。"), "read-only full text");
+                            Check(box.SelectedText == "Beta", "first match by document position");
+                            int later = box.Text.IndexOf("ALPHA", StringComparison.Ordinal);
+                            box.Select(later, 5);
+                            Check(box.SelectionBackColor.ToArgb() != box.BackColor.ToArgb(), "second term highlighted");
+                        }, Keys.Escape);
+                        Check(copied == null, "Space opens preview without choosing");
                         stage = "测试取用";
                         Key(list, Keys.Enter);
-                        Check(!panel.Visible && takes == 1 && !modeAtTake && copied == sample,
+                        Check(!panel.Visible && takes == 1 && !modeAtTake && copied.Text == sample,
                             "Enter takes the exact original text in copy mode");
                         const string fallback = "已复制，可手动按 Ctrl+V。";
                         panel.ShowPasteHint(fallback);
@@ -156,20 +132,16 @@ namespace ClipboardShelf
                         panel.RefreshHistory();
                         Check(hint.Text == fallback && list.SelectedIndices.Count == 1, "refresh preserves fallback and selection");
                         button.PerformClick();
-                        Check(!panel.Visible && takes == 2 && modeAtTake && copied == sample, "button takes selection in paste mode");
+                        Check(!panel.Visible && takes == 2 && modeAtTake && copied.Text == sample, "button takes selection in paste mode");
                         panel.ShowHistory();
                         Check(hint.Text != fallback, "show pending fallback once");
                         Find<Button>(panel, b => b.Text == "取消收藏").PerformClick();
                         Check(list.VirtualListSize == 0, "unstar removes result from favorites");
                         scope.SelectedItem = "全部记录";
                         Check(list.VirtualListSize == 2, "two visible rows for double click");
-                        Rectangle bounds = list.GetItemRect(1);
-                        Point point = new Point(bounds.Left + 8, bounds.Top + bounds.Height / 2);
-                        Check(list.HitTest(point).Item != null && list.HitTest(point).Item.Index == 1, "hit actual second list row");
                         string target = store.Search("", DateTime.Today, DateTime.Today.AddDays(1), false, 1)[1].Text;
-                        typeof(Control).GetMethod("OnMouseDoubleClick", BindingFlags.NonPublic | BindingFlags.Instance)
-                            .Invoke(list, new object[] { new MouseEventArgs(MouseButtons.Left, 2, point.X, point.Y, 0) });
-                        Check(!panel.Visible && takes == 3 && modeAtTake && copied == target, "double click takes hit row in paste mode");
+                        DoubleClickRow(list, 1);
+                        Check(!panel.Visible && takes == 3 && modeAtTake && copied.Text == target, "double click takes hit row in paste mode");
 
                         stage = "测试搜索结果快捷编号";
                         // A match past the title must also be exposed to assistive technology.
@@ -204,7 +176,7 @@ namespace ClipboardShelf
                         SendMessage(search.Handle, 0x0102, (IntPtr)'5', IntPtr.Zero); // WM_CHAR
                         Check(takes == 3 && search.Text.Contains("5"), "ordinary digits edit query");
                         search.Text = "数字组";
-                        Check(Command(panel, Keys.Control | Keys.D9, false) && takes == 4 && copied == matches[8].Text
+                        Check(Command(panel, Keys.Control | Keys.D9, false) && takes == 4 && copied.Text == matches[8].Text
                             && modeAtTake && !panel.Visible, "Ctrl+9 takes ninth filtered result through paste callback");
                         enabled = false;
                         panel.ShowHistory();
@@ -214,13 +186,65 @@ namespace ClipboardShelf
                         list.SelectedIndices.Clear();
                         list.SelectedIndices.Add(10);
                         list.EnsureVisible(10);
-                        Check(Command(panel, Keys.Control | Keys.D1, false) && takes == 5 && copied == matches[0].Text
+                        Check(Command(panel, Keys.Control | Keys.D1, false) && takes == 5 && copied.Text == matches[0].Text
                             && !modeAtTake, "Ctrl+1 from list uses same selection path in copy mode");
                         panel.ShowHistory();
                         search.Text = "个人标签";
                         Check(search.Focus(), "single result search focus");
                         Command(panel, Keys.Control | Keys.D2, false);
                         Check(takes == 5 && panel.Visible, "unavailable shortcut does not choose another row");
+
+                        stage = "测试图片筛选与预览";
+                        using (var bitmap = new Bitmap(7, 4))
+                        using (var bytes = new MemoryStream())
+                        {
+                            bitmap.SetPixel(3, 2, Color.Crimson);
+                            bitmap.Save(bytes, System.Drawing.Imaging.ImageFormat.Png);
+                            store.AddImage(bytes.ToArray());
+                        }
+                        string folder = Path.Combine(temp, "仅用于测试的目录");
+                        string[] paths = new string[] { Path.Combine(folder, "设计草稿.txt"), Path.Combine(folder, "第二张图.png") };
+                        store.AddFiles(paths); // File references only. The paths deliberately do not exist.
+                        search.Clear();
+                        enabled = true;
+                        kind.SelectedItem = "图片";
+                        Check(list.VirtualListSize == 1 && list.Items[0].Text.Contains("7 × 4") &&
+                            list.Items[0].Text.Contains("PNG"), "image row contains dimensions and format");
+                        Check(button.Text == "复制所选" && status.Text.Contains("Ctrl+V"), "image explains the manual paste path");
+                        InspectPreview(list, "图片预览", delegate(Form dialog)
+                        {
+                            var picture = Find<PictureBox>(dialog, c => c.AccessibleName == "剪贴板图片");
+                            Check(picture.Image.Width == 7 && picture.Image.Height == 4 &&
+                                picture.SizeMode == PictureBoxSizeMode.Zoom, "native picture shows stored dimensions");
+                            using (var rendered = new Bitmap(picture.Image))
+                                Check(rendered.GetPixel(3, 2).ToArgb() == Color.Crimson.ToArgb(), "PNG pixel preserved in preview");
+                        }, Keys.Escape);
+                        Check(takes == 5 && panel.Visible && list.Focused, "image preview restores focus without taking");
+                        DoubleClickRow(list, 0);
+                        Check(takes == 6 && !panel.Visible && copied.Kind == 3 && copied.ImageWidth == 7,
+                            "double click takes the native image record");
+
+                        stage = "测试文件引用筛选、预览与取用";
+                        panel.ShowHistory();
+                        kind.SelectedItem = "文件";
+                        Check(list.VirtualListSize == 1 && list.Items[0].Text.Contains("设计草稿.txt") &&
+                            list.Items[0].Text.Contains("第二张图.png") && list.Items[0].Text.Contains("2 项"),
+                            "file group row describes names and count");
+                        search.Text = "第二张图";
+                        Check(list.VirtualListSize == 1 && ((ResultRow)list.Items[0].Tag).SnippetMatches.Count > 0,
+                            "query highlights a subsequent file path");
+                        InspectPreview(list, "文件列表", delegate(Form dialog)
+                        {
+                            var files = Find<ListView>(dialog, c => c.AccessibleName == "记录中的文件路径");
+                            Check(files.VirtualListSize == 2 && files.Items[0].Text == "设计草稿.txt" &&
+                                files.Items[1].SubItems[1].Text == paths[1], "file preview preserves ordered names and original paths");
+                        }, Keys.Space);
+                        Check(takes == 6 && panel.Visible && list.Focused, "file preview closes without opening or taking");
+                        Check(Command(panel, Keys.Control | Keys.D1, false) && takes == 7 && copied.Kind == 4 &&
+                            copied.FilePaths[1] == paths[1], "number shortcut takes original file references");
+                        panel.ShowHistory();
+                        button.PerformClick();
+                        Check(takes == 8 && !panel.Visible && copied.FileCount == 2, "copy button takes native file group");
                     }
                     Console.WriteLine("WindowCheck passed.");
                     return 0;
@@ -232,6 +256,47 @@ namespace ClipboardShelf
                 }
                 finally { if (Directory.Exists(temp)) Directory.Delete(temp, true); }
             }
+        }
+
+        private static void DoubleClickRow(ListView list, int index)
+        {
+            Rectangle bounds = list.GetItemRect(index);
+            Point point = new Point(bounds.Left + 8, bounds.Top + bounds.Height / 2);
+            ListViewItem hit = list.HitTest(point).Item;
+            Check(hit != null && hit.Index == index, "double click hits intended row");
+            typeof(Control).GetMethod("OnMouseDoubleClick", BindingFlags.NonPublic | BindingFlags.Instance)
+                .Invoke(list, new object[] { new MouseEventArgs(MouseButtons.Left, 2, point.X, point.Y, 0) });
+        }
+
+        private static void InspectPreview(ListView list, string caption, Action<Form> inspect, Keys dismiss)
+        {
+            bool found = false;
+            Exception failure = null;
+            using (var timer = new System.Windows.Forms.Timer { Interval = 50 })
+            {
+                timer.Tick += delegate
+                {
+                    Form dialog = null;
+                    foreach (Form open in Application.OpenForms)
+                        if (open.Text == caption) { dialog = open; break; }
+                    if (dialog == null) return;
+                    timer.Stop();
+                    found = true;
+                    try
+                    {
+                        inspect(dialog);
+                        Key(dialog.ActiveControl ?? dialog, dismiss);
+                        Check(dialog.DialogResult == DialogResult.Cancel || !dialog.Visible, "preview dismissal key");
+                    }
+                    catch (Exception ex) { failure = ex; }
+                    finally { if (dialog.Visible && !dialog.IsDisposed) dialog.Close(); }
+                };
+                timer.Start();
+                list.Focus();
+                Key(list, Keys.Space);
+            }
+            if (failure != null) throw failure;
+            Check(found, "Space opens " + caption);
         }
 
         private static void CheckCompactLayout(Form panel, ListView list, TextBox search)

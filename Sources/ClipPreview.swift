@@ -19,15 +19,32 @@ final class ClipPreview: NSObject {
     private var sheet: PreviewSheet?
 
     func show(text: String, query: String, from parent: NSWindow) {
-        guard sheet == nil, parent.attachedSheet == nil else { return }
-        let bounds = NSRect(x: 0, y: 0, width: min(760, max(380, parent.frame.width - 40)),
-                            height: min(460, max(260, parent.frame.height - 64)))
-        let panel = PreviewSheet(contentRect: bounds, styleMask: [.titled],
-                                 backing: .buffered, defer: false)
-        panel.title = "全文预览"
-        panel.isReleasedWhenClosed = false
-        panel.onDismiss = { [weak self] in self?.dismiss() }
+        showText(text, query: query, title: "全文预览", from: parent)
+    }
 
+    func show(_ content: ClipContent, query: String, from parent: NSWindow) throws {
+        switch content {
+        case .text(let text):
+            show(text: text, query: query, from: parent)
+        case .files(let urls):
+            let details = urls.map { "\($0.lastPathComponent)\n\($0.path)" }.joined(separator: "\n\n")
+            showText(details, query: query, title: "文件预览 · \(urls.count) 项", from: parent)
+        case .image(let image):
+            // NSImageView advertises the bitmap's natural width as its intrinsic size.
+            // A flexible viewport keeps large images inside the parent window's preview sheet.
+            let viewport = NSView()
+            let view = NSImageView(frame: viewport.bounds)
+            view.autoresizingMask = [.width, .height]
+            view.image = try image.previewImage()
+            view.imageScaling = .scaleProportionallyDown
+            view.setAccessibilityLabel(image.label)
+            viewport.addSubview(view)
+            present(title: image.label.replacingOccurrences(of: "\n", with: " · "), body: viewport,
+                    firstResponder: nil, from: parent)
+        }
+    }
+
+    private func showText(_ text: String, query: String, title: String, from parent: NSWindow) {
         let scroll = NSTextView.scrollableTextView()
         let view = scroll.documentView as! NSTextView
         view.isEditable = false
@@ -38,19 +55,33 @@ final class ClipPreview: NSObject {
         scroll.borderType = .bezelBorder
         let firstMatch = setContents(text, query: query, in: view)
 
+        present(title: title, body: scroll, firstResponder: view, from: parent)
+        view.scrollRangeToVisible(firstMatch ?? NSRange(location: 0, length: 0))
+    }
+
+    private func present(title: String, body: NSView, firstResponder: NSResponder?, from parent: NSWindow) {
+        guard sheet == nil, parent.attachedSheet == nil else { return }
+        let bounds = NSRect(x: 0, y: 0, width: min(760, max(380, parent.frame.width - 40)),
+                            height: min(460, max(260, parent.frame.height - 64)))
+        let panel = PreviewSheet(contentRect: bounds, styleMask: [.titled],
+                                 backing: .buffered, defer: false)
+        panel.title = title
+        panel.isReleasedWhenClosed = false
+        panel.onDismiss = { [weak self] in self?.dismiss() }
+
         let done = NSButton(title: "关闭", target: self, action: #selector(dismiss))
         done.bezelStyle = .rounded
         let root = NSView()
         panel.contentView = root
-        for child in [scroll, done] as [NSView] {
+        for child in [body, done] as [NSView] {
             child.translatesAutoresizingMaskIntoConstraints = false
             root.addSubview(child)
         }
         NSLayoutConstraint.activate([
-            scroll.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 14),
-            scroll.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -14),
-            scroll.topAnchor.constraint(equalTo: root.topAnchor, constant: 14),
-            scroll.bottomAnchor.constraint(equalTo: done.topAnchor, constant: -10),
+            body.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 14),
+            body.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -14),
+            body.topAnchor.constraint(equalTo: root.topAnchor, constant: 14),
+            body.bottomAnchor.constraint(equalTo: done.topAnchor, constant: -10),
             done.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -14),
             done.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -10)
         ])
@@ -64,9 +95,8 @@ final class ClipPreview: NSObject {
             self?.sheet = nil
             if let parent, parent.isVisible, let previous { parent.makeFirstResponder(previous) }
         }
-        panel.makeFirstResponder(view)
+        panel.makeFirstResponder(firstResponder ?? done)
         root.layoutSubtreeIfNeeded()
-        view.scrollRangeToVisible(firstMatch ?? NSRange(location: 0, length: 0))
     }
 
     @objc func dismiss() {
