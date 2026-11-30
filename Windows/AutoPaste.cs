@@ -96,6 +96,13 @@ namespace ClipboardShelf
             if (callback != null && message != null) callback(message);
         }
 
+        internal void Dismiss()
+        {
+            var origin = target;
+            Cancel();
+            if (origin != null && desktop.OwnWindow(desktop.Front)) desktop.Restore(origin);
+        }
+
         internal void BeginCopy()
         {
             ++generation;

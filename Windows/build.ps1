@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([switch]$Test, [switch]$Package)
+param([switch]$Test, [switch]$Package, [switch]$IsolatedDesktopTest)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
 $out = Join-Path $root 'build\windows'
@@ -28,6 +28,13 @@ if ($Test) {
     if ($LASTEXITCODE) { throw 'Paste test build failed.' }
     & $paste
     if ($LASTEXITCODE) { throw 'Paste tests failed.' }
+}
+if ($IsolatedDesktopTest) {
+    $desktop = Join-Path $out 'DesktopCheck.exe'
+    & $csc /nologo /warnaserror+ /codepage:65001 "/out:$desktop" /main:ClipboardShelf.DesktopCheck /reference:System.Windows.Forms.dll /reference:System.Drawing.dll $automation $sources "$PSScriptRoot\Tests\DesktopCheck.cs"
+    if ($LASTEXITCODE) { throw 'Desktop integration test build failed.' }
+    & $desktop --isolated-desktop
+    if ($LASTEXITCODE) { throw 'Desktop integration test failed.' }
 }
 if ($Package) {
     $cmd = Get-Command makensis.exe -ErrorAction SilentlyContinue

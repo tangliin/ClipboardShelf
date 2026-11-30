@@ -203,7 +203,14 @@ namespace ClipboardShelf
 
         private void OnHotKey(int id)
         {
-            if (!closing && id == hotKeyId && id != 0) OpenHistory();
+            if (closing || id == 0 || id != hotKeyId) return;
+            if (history.Visible && history.Enabled && history.ContainsFocus && settings == null)
+            {
+                history.Hide();
+                autoPaste.Dismiss();
+                return;
+            }
+            OpenHistory();
         }
 
         private bool Register(Shortcut chord, int id)
