@@ -1,0 +1,217 @@
+import AppKit
+
+private final class ShelfApp: NSObject, NSApplicationDelegate {
+    private var store: HistoryStore!
+    private var panel: HistoryPanel!
+    private var capture: ClipboardCapture!
+    private var shortcut: HistoryShortcut?
+    private var selectedChord = ShortcutChord.load(from: .standard)
+    private var shortcutLabel: String {
+        shortcut == nil ? "未启用（\(selectedChord.label)）" : selectedChord.label
+    }
+    private var statusItem: NSStatusItem?
+    private var previousApp: NSRunningApplication?
+    private var cleanupTimer: Timer?
+    private var paused = false
+    private var storageError: String?
+    private let prefs = UserDefaults.standard
+    private var retentionDays: Int {
+        let saved = prefs.integer(forKey: "RetentionDays")
+        return (1...3650).contains(saved) ? saved : 30
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        do {
+            let support = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
+                                                       appropriateFor: nil, create: true)
+            store = try HistoryStore(url: support.appendingPathComponent("ClipboardShelf/history.sqlite"))
+            try prune(days: retentionDays)
+        } catch {
+            showError("无法打开剪贴板历史", error.localizedDescription)
+            NSApp.terminate(nil)
+            return
+        }
+
+        capture = ClipboardCapture { [weak self] text in
+            guard let self else { return }
+            do {
+                try self.store.record(text, at: Date())
+                self.panel.refresh()
+            } catch { self.reportStorageError(error) }
+        }
+        panel = HistoryPanel(search: { [unowned self] query, limit, offset in
+            try store.search(query, limit: limit, offset: offset)
+        }, choose: { [weak self] clip in
+            self?.select(clip)
+        }, delete: { [unowned self] id in
+            try store.delete(id: id)
+        }, getDays: { [unowned self] in retentionDays }, setDays: { [unowned self] days in
+            try prune(days: days)
+            prefs.set(days, forKey: "RetentionDays")
+        })
+        makeMenuBar()
+        _ = registerShortcut(selectedChord)
+        panel.configureShortcut(current: { [unowned self] in shortcutLabel },
+                                change: { [unowned self] chord in
+            guard registerShortcut(chord) else {
+                throw NSError(domain: "local.clipboardshelf.shortcut", code: 1, userInfo: [
+                    NSLocalizedDescriptionKey: "macOS 无法注册 \(chord.label)，请换一个组合。"
+                ])
+            }
+            chord.save(to: prefs)
+            refreshStatus()
+        })
+        paused = prefs.bool(forKey: "Paused")
+        if !paused { capture.start() }
+        refreshStatus()
+        let timer = Timer(timeInterval: 60, target: self, selector: #selector(cleanup), userInfo: nil, repeats: true)
+        timer.tolerance = 5
+        RunLoop.main.add(timer, forMode: .common)
+        cleanupTimer = timer
+        NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(cleanup),
+                                        name: NSWorkspace.didWakeNotification, object: nil)
+        openHistory()
+    }
+
+    private func registerShortcut(_ chord: ShortcutChord) -> Bool {
+        if shortcut != nil && chord == selectedChord { return true }
+        guard let candidate = HistoryShortcut(chord: chord, action: { [weak self] in
+            guard let self, !self.panel.keepCurrentShortcutIfRecording() else { return }
+            self.togglePanel()
+        }) else { return false }
+
+        // Keep the working binding until macOS accepts its replacement.
+        shortcut = candidate
+        selectedChord = chord
+        return true
+    }
+
+    private func prune(days: Int) throws {
+        try store.prune(before: Date().addingTimeInterval(-Double(days) * 86400))
+    }
+
+    @objc private func cleanup() {
+        do { try prune(days: retentionDays); panel.refresh() }
+        catch { reportStorageError(error) }
+    }
+
+    private func reportStorageError(_ error: Error) {
+        storageError = error.localizedDescription
+        refreshStatus()
+    }
+
+    private func showError(_ title: String, _ detail: String) {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = detail
+        alert.addButton(withTitle: "好")
+        alert.runModal()
+    }
+
+    private func makeMenuBar() {
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        item.button?.target = self
+        item.button?.action = #selector(statusClicked)
+        item.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        statusItem = item
+
+        let menu = NSMenu()
+        let appMenuItem = NSMenuItem()
+        let appMenu = NSMenu()
+        appMenu.addItem(withTitle: "退出拾贴", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        appMenuItem.submenu = appMenu
+        menu.addItem(appMenuItem)
+        let editItem = NSMenuItem()
+        let edit = NSMenu(title: "编辑")
+        for (title, action, key) in [("剪切", "cut:", "x"), ("复制", "copy:", "c"),
+                                     ("粘贴", "paste:", "v"), ("全选", "selectAll:", "a")] {
+            edit.addItem(withTitle: title, action: Selector(action), keyEquivalent: key)
+        }
+        editItem.submenu = edit
+        menu.addItem(editItem)
+        NSApp.mainMenu = menu
+    }
+
+    private func refreshStatus() {
+        let name = storageError != nil ? "exclamationmark.triangle" : (paused ? "pause.circle" : "list.clipboard")
+        let button = statusItem?.button
+        button?.image = NSImage(systemSymbolName: name, accessibilityDescription: "拾贴")
+        if button?.image == nil { button?.title = "拾贴" }
+        button?.toolTip = paused ? "拾贴（已暂停）" : "拾贴 · 打开历史 \(shortcutLabel)，右键显示菜单"
+    }
+
+    @objc private func statusClicked() {
+        guard let event = NSApp.currentEvent, let button = statusItem?.button else { return }
+        if event.type != .rightMouseUp && !event.modifierFlags.contains(.control) {
+            togglePanel()
+            return
+        }
+        let menu = NSMenu()
+        for (title, selector) in [("打开历史   \(shortcutLabel)", #selector(openHistory)),
+                                  (paused ? "继续记录" : "暂停记录", #selector(togglePause)),
+                                  ("退出拾贴", #selector(quitApp))] {
+            let item = menu.addItem(withTitle: title, action: selector, keyEquivalent: "")
+            item.target = self
+        }
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: -2), in: button)
+    }
+
+    @objc private func togglePause() {
+        paused.toggle()
+        prefs.set(paused, forKey: "Paused")
+        if paused { capture.stop() } else { capture.start() }
+        refreshStatus()
+    }
+
+    private func togglePanel() {
+        if panel.isVisible && NSApp.isActive { panel.dismiss(); restoreFocus() }
+        else { openHistory() }
+    }
+
+    @objc private func openHistory() {
+        if let active = NSWorkspace.shared.frontmostApplication,
+           active.processIdentifier != ProcessInfo.processInfo.processIdentifier {
+            previousApp = active
+        }
+        cleanup()
+        panel.show()
+        if let message = storageError {
+            storageError = nil
+            refreshStatus()
+            showError("历史记录存储出错", message)
+        }
+    }
+
+    private func select(_ clip: Clip) {
+        guard capture.copy(clip.text) else {
+            showError("复制失败", "请再选一次这条记录。")
+            return
+        }
+        panel.dismiss()
+        restoreFocus()
+    }
+
+    private func restoreFocus() {
+        if let previousApp, !previousApp.isTerminated { previousApp.activate(options: []) }
+        previousApp = nil
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if panel != nil { openHistory() }
+        return true
+    }
+
+    @objc private func quitApp() { NSApp.terminate(nil) }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        capture?.stop()
+        cleanupTimer?.invalidate()
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
+    }
+}
+
+let application = NSApplication.shared
+private let delegate = ShelfApp()
+application.setActivationPolicy(.accessory)
+application.delegate = delegate
+application.run()
