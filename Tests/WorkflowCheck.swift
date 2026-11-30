@@ -39,7 +39,7 @@ struct WorkflowCheck {
         let panel = HistoryPanel(search: restored.search, choose: { clip in
             precondition(capture.copy(clip.text))
             chosen = clip.text
-        }, delete: restored.delete, getDays: { 30 }, setDays: { _ in })
+        }, delete: restored.delete, setFavorite: restored.setFavorite, getDays: { 30 }, setDays: { _ in })
         panel.show()
         defer { panel.dismiss() }
         guard let root = app.windows.first(where: { $0.title == "拾贴" })?.contentView else {
