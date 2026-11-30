@@ -19,7 +19,7 @@ if ($Test) {
     & $check
     if ($LASTEXITCODE) { throw 'Store tests failed.' }
     $ui = Join-Path $out 'WindowCheck.exe'
-    & $csc /nologo /warnaserror+ /codepage:65001 "/out:$ui" /reference:System.Windows.Forms.dll /reference:System.Drawing.dll "$PSScriptRoot\ResultSearch.cs" "$PSScriptRoot\HistoryStore.cs" "$PSScriptRoot\HistoryWindow.cs" "$PSScriptRoot\Tests\WindowCheck.cs"
+    & $csc /nologo /warnaserror+ /codepage:65001 "/out:$ui" /reference:System.Windows.Forms.dll /reference:System.Drawing.dll "$PSScriptRoot\ResultSearch.cs" "$PSScriptRoot\HistoryStore.cs" "$PSScriptRoot\HistoryWindow.cs" "$PSScriptRoot\ImageThumbnails.cs" "$PSScriptRoot\Tests\WindowCheck.cs"
     if ($LASTEXITCODE) { throw 'Window test build failed.' }
     & $ui
     if ($LASTEXITCODE) { throw 'Window tests failed.' }

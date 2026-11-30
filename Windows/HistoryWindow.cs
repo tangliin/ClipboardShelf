@@ -26,6 +26,8 @@ namespace ClipboardShelf
         private readonly Button remove = MakeButton("删除");
         private readonly Button use = MakeButton("复制所选");
         private readonly ImageList rowHeight = new ImageList();
+        private readonly ImageThumbnails thumbnails;
+        private readonly Timer thumbnailTimer = new Timer { Interval = 25 };
         private readonly Label searchLabel = MakeLabel("搜索");
         private Font titleFont;
         private int titleLineHeight;
@@ -47,6 +49,16 @@ namespace ClipboardShelf
         public HistoryWindow(HistoryStore store, Action<Clip> copy, Action settings)
         {
             this.store = store;
+            thumbnails = new ImageThumbnails(store.ReadImage);
+            thumbnailTimer.Tick += AdvanceThumbnails;
+            VisibleChanged += delegate
+            {
+                if (!Visible)
+                {
+                    thumbnailTimer.Stop();
+                    thumbnails.Clear();
+                }
+            };
             this.copy = copy;
             this.settings = settings;
             Text = "拾贴";
@@ -361,6 +373,7 @@ namespace ClipboardShelf
                 }
                 finally { list.EndUpdate(); }
                 ResizeColumns();
+                ScheduleThumbnails();
                 UpdateButtons();
                 ShowResultCount();
             }
@@ -508,11 +521,26 @@ namespace ClipboardShelf
                 TextRenderer.MeasureText(e.Graphics, type, list.Font, Size.Empty, TextFormatFlags.NoPadding).Width) + gap;
             int right = r.Right - gap;
             int itemX = number.Right + gap;
-            if (clip.Kind == 3 || clip.Kind == 4)
+            if (clip.Kind == 3)
+            {
+                int edge = ThumbnailEdge();
+                var tile = new Rectangle(itemX, r.Y + (r.Height - edge) / 2, edge, edge);
+                Bitmap image;
+                if (!thumbnails.TryGet(clip, edge, out image)) ScheduleThumbnails();
+                if (image != null) DrawThumbnail(e.Graphics, tile, image, foreground, contrast);
+                else
+                {
+                    int glyph = Math.Min(edge, Math.Max(12, list.Font.Height));
+                    DrawMediaGlyph(e.Graphics, new Rectangle(tile.X + (edge - glyph) / 2,
+                        tile.Y + (edge - glyph) / 2, glyph, glyph), true, contrast ? foreground : Jade);
+                }
+                itemX += edge + gap;
+            }
+            else if (clip.Kind == 4)
             {
                 int glyph = Math.Max(12, list.Font.Height);
                 DrawMediaGlyph(e.Graphics, new Rectangle(itemX, r.Y + (r.Height - glyph) / 2, glyph, glyph),
-                    clip.Kind == 3, contrast ? foreground : Jade);
+                    false, contrast ? foreground : Jade);
                 itemX += glyph + gap;
             }
             int itemWidth = Math.Max(1, right - timeWidth - gap - itemX);
@@ -529,6 +557,73 @@ namespace ClipboardShelf
             meta.Height = detailLineHeight;
             TextRenderer.DrawText(e.Graphics, type, list.Font, meta, secondary, LineFlags | TextFormatFlags.Right);
             if (selected && list.Focused) ControlPaint.DrawFocusRectangle(e.Graphics, Rectangle.Inflate(r, -1, -1), foreground, background);
+        }
+
+        private int ThumbnailEdge()
+        {
+            int margin = Math.Max(4, detailLineHeight / 3);
+            return Math.Max(1, Math.Min(ImageThumbnails.MaxEdge, rowHeight.ImageSize.Height - margin));
+        }
+
+        private void ScheduleThumbnails()
+        {
+            if (!IsDisposed && !Disposing && Visible && WindowState != FormWindowState.Minimized && !thumbnailTimer.Enabled)
+                thumbnailTimer.Start();
+        }
+
+        private void AdvanceThumbnails(object sender, EventArgs e)
+        {
+            if (!Visible || IsDisposed || Disposing || !list.IsHandleCreated || WindowState == FormWindowState.Minimized)
+            {
+                thumbnailTimer.Stop();
+                thumbnails.Clear();
+                return;
+            }
+            var visible = new List<Clip>();
+            int first = -1, last = -1;
+            if (rows.Count != 0)
+            {
+                ListViewItem top = list.TopItem;
+                if (top != null) first = top.Index;
+            }
+            Rectangle viewport = list.ClientRectangle;
+            for (int i = first; i >= 0 && i < rows.Count && visible.Count < ImageThumbnails.Capacity; ++i)
+            {
+                Rectangle bounds = list.GetItemRect(i);
+                if (bounds.IsEmpty || bounds.Top >= viewport.Bottom) break;
+                last = i;
+                if (bounds.IntersectsWith(viewport) && rows[i].Kind == 3) visible.Add(rows[i]);
+            }
+            Guid? changed;
+            if (!thumbnails.Advance(visible, ThumbnailEdge(), out changed)) thumbnailTimer.Stop();
+            if (!changed.HasValue) return;
+            for (int i = first; i >= 0 && i <= last; ++i)
+                if (rows[i].Id == changed.Value)
+                {
+                    list.Invalidate(list.GetItemRect(i));
+                    break;
+                }
+        }
+
+        private static void DrawThumbnail(Graphics g, Rectangle tile, Bitmap image, Color foreground, bool contrast)
+        {
+            var photo = new Rectangle(tile.X + (tile.Width - image.Width) / 2,
+                tile.Y + (tile.Height - image.Height) / 2, image.Width, image.Height);
+            using (var paper = new SolidBrush(contrast ? SystemColors.Window : Color.FromArgb(251, 252, 251)))
+                g.FillRectangle(paper, photo);
+            if (!contrast)
+            {
+                int cell = Math.Max(3, (int)Math.Round(4 * g.DpiX / 96));
+                using (var gray = new SolidBrush(Color.FromArgb(216, 222, 219)))
+                    for (int y = 0; y < photo.Height; y += cell)
+                        for (int x = (y / cell % 2) * cell; x < photo.Width; x += 2 * cell)
+                            g.FillRectangle(gray, photo.X + x, photo.Y + y, Math.Min(cell, photo.Width - x),
+                                Math.Min(cell, photo.Height - y));
+            }
+            g.DrawImageUnscaled(image, photo.Location);
+            Color border = contrast ? foreground : Color.FromArgb(157, 172, 165);
+            using (var pen = new Pen(border))
+                g.DrawRectangle(pen, photo.X - 1, photo.Y - 1, photo.Width + 1, photo.Height + 1);
         }
 
         private static void DrawMediaGlyph(Graphics graphics, Rectangle area, bool image, Color color)
@@ -860,6 +955,12 @@ namespace ClipboardShelf
 
         protected override void Dispose(bool disposing)
         {
+            if (disposing)
+            {
+                thumbnailTimer.Stop();
+                thumbnailTimer.Dispose();
+                thumbnails.Dispose();
+            }
             base.Dispose(disposing);
             if (disposing)
             {

@@ -220,7 +220,8 @@ namespace ClipboardShelf
         {
             if (clip == null || clip.Kind != 3) throw new InvalidOperationException("该记录没有图片。");
             string path = ImagePath(clip.Id);
-            using (var stream = File.OpenRead(path))
+            // A thumbnail reader may overlap deletion, retention cleanup or atomic image repair.
+            using (var stream = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete))
             {
                 if (stream.Length != clip.ImageByteCount || stream.Length > MaxImageBytes) throw Damaged(path);
                 using (var reader = new BinaryReader(stream))
