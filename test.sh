@@ -10,5 +10,7 @@ check() {
     "$stage/$name"
 }
 check CaptureCheck Sources/ClipboardCapture.swift
-check WorkflowCheck Sources/HistoryStore.swift Sources/ClipboardCapture.swift Sources/HistoryPanel.swift Sources/HistoryShortcut.swift
+check PreviewCheck Sources/ClipPreview.swift
+check Store12Check Sources/HistoryStore.swift
+check WorkflowCheck Sources/ClipPreview.swift Sources/HistoryStore.swift Sources/ClipboardCapture.swift Sources/HistoryPanel.swift Sources/HistoryShortcut.swift
 check ShortcutCheck Sources/HistoryShortcut.swift
