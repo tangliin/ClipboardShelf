@@ -152,7 +152,7 @@ namespace ClipboardShelf
             DateTime from = fromLocal.HasValue ? fromLocal.Value.ToUniversalTime() : DateTime.MinValue;
             DateTime until = untilLocal.HasValue ? untilLocal.Value.ToUniversalTime() : DateTime.MaxValue;
             DateTime cutoff = Cutoff();
-            string[] terms = (query ?? "").Split((char[])null, StringSplitOptions.RemoveEmptyEntries);
+            var search = new ResultSearch(query);
             var favorites = new List<Clip>();
             var ordinary = new List<Clip>();
             foreach (Clip clip in newestFirst)
@@ -160,19 +160,11 @@ namespace ClipboardShelf
                 if (clip.CopiedUtc < from) break;
                 if (clip.CopiedUtc >= until || (!clip.Favorite && (favoritesOnly || clip.CopiedUtc < cutoff))) continue;
                 if ((kind == 1 && clip.IsLink) || (kind == 2 && !clip.IsLink)) continue;
-                if (!MatchesAll(clip, terms)) continue;
+                if (!search.Matches(clip.Text, clip.Name)) continue;
                 (clip.Favorite ? favorites : ordinary).Add(clip);
             }
             favorites.AddRange(ordinary);
             return favorites;
-        }
-
-        private static bool MatchesAll(Clip clip, string[] terms)
-        {
-            foreach (string term in terms)
-                if (clip.Text.IndexOf(term, StringComparison.OrdinalIgnoreCase) < 0
-                 && clip.Name.IndexOf(term, StringComparison.OrdinalIgnoreCase) < 0) return false;
-            return true;
         }
 
         private DateTime Cutoff() { return utcNow().AddDays(-RetentionDays); }

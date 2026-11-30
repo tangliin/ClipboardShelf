@@ -14,12 +14,12 @@ $sources = (Get-ChildItem "$PSScriptRoot\*.cs").FullName
 if ($LASTEXITCODE) { throw 'Windows application build failed.' }
 if ($Test) {
     $check = Join-Path $out 'StoreCheck.exe'
-    & $csc /nologo /warnaserror+ /codepage:65001 "/out:$check" "$PSScriptRoot\HistoryStore.cs" "$PSScriptRoot\Tests\StoreCheck.cs"
+    & $csc /nologo /warnaserror+ /codepage:65001 "/out:$check" "$PSScriptRoot\ResultSearch.cs" "$PSScriptRoot\HistoryStore.cs" "$PSScriptRoot\Tests\StoreCheck.cs"
     if ($LASTEXITCODE) { throw 'Store test build failed.' }
     & $check
     if ($LASTEXITCODE) { throw 'Store tests failed.' }
     $ui = Join-Path $out 'WindowCheck.exe'
-    & $csc /nologo /warnaserror+ /codepage:65001 "/out:$ui" /reference:System.Windows.Forms.dll /reference:System.Drawing.dll "$PSScriptRoot\HistoryStore.cs" "$PSScriptRoot\HistoryWindow.cs" "$PSScriptRoot\Tests\WindowCheck.cs"
+    & $csc /nologo /warnaserror+ /codepage:65001 "/out:$ui" /reference:System.Windows.Forms.dll /reference:System.Drawing.dll "$PSScriptRoot\ResultSearch.cs" "$PSScriptRoot\HistoryStore.cs" "$PSScriptRoot\HistoryWindow.cs" "$PSScriptRoot\Tests\WindowCheck.cs"
     if ($LASTEXITCODE) { throw 'Window test build failed.' }
     & $ui
     if ($LASTEXITCODE) { throw 'Window tests failed.' }

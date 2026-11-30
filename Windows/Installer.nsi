@@ -1,15 +1,15 @@
 Unicode true
 RequestExecutionLevel user
-Name "拾贴 1.3"
-OutFile "${__FILEDIR__}\..\build\windows\ClipboardShelf-1.3-Windows-Setup.exe"
+Name "拾贴 1.4"
+OutFile "${__FILEDIR__}\..\build\windows\ClipboardShelf-1.4-Windows-Setup.exe"
 InstallDir "$LOCALAPPDATA\Programs\ClipboardShelf"
 Icon "ClipboardShelf.ico"
 UninstallIcon "ClipboardShelf.ico"
 SetCompressor /SOLID lzma
-VIProductVersion "1.3.0.0"
+VIProductVersion "1.4.0.0"
 VIAddVersionKey "ProductName" "拾贴"
 VIAddVersionKey "FileDescription" "拾贴 Windows 安装程序"
-VIAddVersionKey "FileVersion" "1.3.0.0"
+VIAddVersionKey "FileVersion" "1.4.0.0"
 VIAddVersionKey "LegalCopyright" "ClipboardShelf contributors (MIT)"
 !include "MUI2.nsh"
 !define MUI_ABORTWARNING
@@ -46,7 +46,7 @@ Section "拾贴"
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   CreateShortCut "$SMPROGRAMS\拾贴.lnk" "$INSTDIR\ClipboardShelf.exe"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ClipboardShelf" "DisplayName" "拾贴"
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ClipboardShelf" "DisplayVersion" "1.3"
+  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ClipboardShelf" "DisplayVersion" "1.4"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ClipboardShelf" "DisplayIcon" "$INSTDIR\ClipboardShelf.exe"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ClipboardShelf" "UninstallString" '"$INSTDIR\Uninstall.exe"'
   WriteRegDWORD HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\ClipboardShelf" "NoModify" 1

@@ -18,9 +18,49 @@ namespace ClipboardShelf
             {
                 CheckHistory(root);
                 CheckSearchOrder(Path.Combine(root, "search-order"));
+                CheckResultRows();
                 Console.WriteLine("StoreCheck passed: persistence, deduplication, multi-term search, pin order, filters, expiry, failed writes and corruption.");
             }
             finally { Directory.Delete(root, true); }
+        }
+
+        private static string[] Marked(string text, System.Collections.Generic.List<MatchSpan> hits)
+        {
+            return hits.ConvertAll(hit => text.Substring(hit.Start, hit.Length)).ToArray();
+        }
+
+        private static void CheckResultRows()
+        {
+            string original = new string('前', 15000) + "🙂abcdefghijk计划\r\n交付给Été。";
+            ResultRow row = new ResultSearch("项目　计划 été 交付").Row(original, "项目🔖");
+            Check(row.Title == "项目🔖" && String.Join("|", Marked(row.Title, row.TitleMatches)) == "项目", "favorite alias title");
+            Check(row.Snippet.StartsWith("…🙂") && !row.Snippet.Contains("\n"), "distant matching single-line snippet");
+            Check(String.Join("|", Marked(row.Snippet, row.SnippetMatches)) == "计划|交付|Été", "Unicode offsets after multiline normalization");
+            row = new ResultSearch("").Row("\r\n　目录\n \n 第二行", "");
+            Check(row.Title == "目录" && row.Snippet == "第二行", "first meaningful line and continuation");
+            row = new ResultSearch("ab ABC").Row("🙂aBc!", "");
+            Check(row.Snippet == "" && String.Join("|", Marked(row.Title, row.TitleMatches)) == "aBc", "overlapping terms merged");
+            Check(new ResultSearch("").Row("\r\n\t", "").Title == "空白文本", "whitespace-only clip");
+            row = new ResultSearch("入口").Row("https://example.org", new string('名', 150) + "入口");
+            Check(row.Title.StartsWith("…") && String.Join("|", Marked(row.Title, row.TitleMatches)) == "入口"
+                && row.Snippet == "https://example.org" && row.SnippetMatches.Count == 0, "distant hit in alias only");
+            string word = new string('研', 150);
+            row = new ResultSearch(word).Row(new string('前', 300) + word, "");
+            Check(row.Snippet.StartsWith("…") && row.Snippet.EndsWith("…") && row.SnippetMatches.Count == 1
+                && Marked(row.Snippet, row.SnippetMatches)[0].StartsWith("研研"), "visible portion of long term");
+            row = new ResultSearch("").Row(new string('a', 51) + "👩‍💻接续", "");
+            Check(row.Title.Contains("👩‍💻") && row.Snippet == "接续", "joined emoji stays intact");
+            foreach (char glyph in new char[] { '例', 'x' })
+            {
+                string line = new string(glyph, 40) + "目标WORD";
+                var terms = new ResultSearch("word");
+                row = terms.Row(line, "");
+                Check(row.Title == line && row.SnippetMatches[0].Start <= 13
+                    && Marked(row.Snippet, row.SnippetMatches)[0] == "WORD", "late title hit visible in narrow excerpt");
+                row = terms.Row("https://example.org", line);
+                Check(row.TitleMatches[0].Start <= 13 && Marked(row.Title, row.TitleMatches)[0] == "WORD",
+                      "late favorite name hit visible in narrow title");
+            }
         }
 
         private static void CheckSearchOrder(string root)

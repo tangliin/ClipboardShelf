@@ -64,22 +64,28 @@ namespace ClipboardShelf
                         var period = Find<ComboBox>(panel, c => c.AccessibleName == "复制日期");
                         var kind = Find<ComboBox>(panel, c => c.AccessibleName == "内容类型");
                         Check(panel.Visible && list.VirtualListSize == 3, "startup result count");
+                        Check(list.OwnerDraw && list.GetItemRect(0).Height >= list.Font.Height * 2,
+                            "native row has room for title and excerpt");
+                        CheckCompactLayout(panel, list, search);
 
                         stage = "测试自动粘贴开关";
-                        var mode = Find<CheckBox>(panel, c => c.Text == "取用后粘贴到原输入框");
                         var button = Find<Button>(panel, c => c.Text == "复制所选");
                         var hint = Find<Label>(panel, c => c.AccessibleName == "粘贴提示");
                         var status = Find<Label>(panel, c => c.AccessibleName == "操作状态");
-                        Check(mode.Visible && !mode.Checked && changes == 0, "initialize without changing preference");
-                        mode.Checked = true;
-                        Check(enabled && changes == 1 && button.Text == "粘贴所选" && status.Text.Contains("回车粘贴"),
-                            "enable callback and visible action");
-                        mode.Checked = false;
-                        acceptChanges = false;
-                        mode.Checked = true;
-                        Check(!enabled && !mode.Checked && button.Text == "复制所选" && hint.Text.Contains("写入失败"),
-                            "preference failure restores checkbox and action");
-                        acceptChanges = true;
+                        using (var feedback = new Label())
+                        using (var mode = panel.CreatePasteOption(feedback))
+                        {
+                            Check(!mode.Checked && changes == 0, "initialize without changing preference");
+                            mode.Checked = true;
+                            Check(enabled && changes == 1 && button.Text == "粘贴所选" && status.Text.Contains("回车粘贴"),
+                                "enable callback and visible action");
+                            mode.Checked = false;
+                            acceptChanges = false;
+                            mode.Checked = true;
+                            Check(!enabled && !mode.Checked && button.Text == "复制所选" && feedback.Text.Contains("写入失败"),
+                                "preference failure restores checkbox and action");
+                            acceptChanges = true;
+                        }
 
                         stage = "测试收藏与组合筛选";
                         period.SelectedItem = "昨天";
@@ -145,7 +151,7 @@ namespace ClipboardShelf
                         Check(!panel.Visible, "fallback keeps target app in front");
                         enabled = true; // Simulate the preference already saved on disk.
                         panel.ShowHistory();
-                        Check(mode.Checked && button.Text == "粘贴所选" && hint.Text == fallback && changes == 3,
+                        Check(button.Text == "粘贴所选" && hint.Text == fallback && changes == 3,
                             "honor saved mode and show pending fallback on next open");
                         panel.RefreshHistory();
                         Check(hint.Text == fallback && list.SelectedIndices.Count == 1, "refresh preserves fallback and selection");
@@ -160,11 +166,61 @@ namespace ClipboardShelf
                         Rectangle bounds = list.GetItemRect(1);
                         Point point = new Point(bounds.Left + 8, bounds.Top + bounds.Height / 2);
                         Check(list.HitTest(point).Item != null && list.HitTest(point).Item.Index == 1, "hit actual second list row");
-                        string target = list.Items[1].Text;
+                        string target = store.Search("", DateTime.Today, DateTime.Today.AddDays(1), false, 1)[1].Text;
                         typeof(Control).GetMethod("OnMouseDoubleClick", BindingFlags.NonPublic | BindingFlags.Instance)
                             .Invoke(list, new object[] { new MouseEventArgs(MouseButtons.Left, 2, point.X, point.Y, 0) });
-                        Check(!panel.Visible && takes == 3 && modeAtTake && (copied == "another plain entry" ?
-                            target == copied : copied == sample && target.Contains("最后是 ALPHA。")), "double click takes hit row in paste mode");
+                        Check(!panel.Visible && takes == 3 && modeAtTake && copied == target, "double click takes hit row in paste mode");
+
+                        stage = "测试搜索结果快捷编号";
+                        // A match past the title must also be exposed to assistive technology.
+                        string longText = "短标题。\r\n" + new string('甲', 280) + "。资料匹配就在这里。";
+                        store.Add(longText);
+                        panel.ShowHistory();
+                        search.Text = "资料匹配";
+                        Check(list.VirtualListSize == 1 && list.Items[0].Text.Contains("资料匹配"), "query-centered accessible snippet");
+                        Clip named = store.Search("资料匹配", null, null, false, 0)[0];
+                        store.SetFavorite(named.Id, true, "个人标签");
+                        search.Text = "个人标签";
+                        var namedRow = (ResultRow)list.Items[0].Tag;
+                        Check(namedRow.TitleMatches.Count != 0 && list.Items[0].Text.Contains("个人标签"), "favorite-name-only hit");
+                        for (int i = 0; i < 11; i++)
+                        {
+                            clock = clock.AddSeconds(1);
+                            store.Add("数字组 " + i);
+                        }
+                        search.Text = "数字组";
+                        var matches = store.Search(search.Text, DateTime.Today, DateTime.Today.AddDays(1), false, 1);
+                        Check(matches.Count == 11 && list.VirtualListSize == 11 && search.Focus(), "filtered search focus");
+                        Key(search, Keys.Down);
+                        Check(search.Focused && list.SelectedIndices[0] == 1, "Down selects next result while keeping search focus");
+                        Key(search, Keys.Up);
+                        Check(search.Focused && list.SelectedIndices[0] == 0, "Up selects previous result while keeping search focus");
+                        Command(panel, Keys.Control | Keys.D2, true);
+                        Command(panel, Keys.Control | Keys.Shift | Keys.D2, false);
+                        SendMessage(search.Handle, 0x010D, IntPtr.Zero, IntPtr.Zero); // WM_IME_STARTCOMPOSITION
+                        Command(panel, Keys.Control | Keys.D2, false);
+                        SendMessage(search.Handle, 0x010E, IntPtr.Zero, IntPtr.Zero);
+                        Check(takes == 3 && panel.Visible, "repeat, extra modifiers and IME leave selection untouched");
+                        SendMessage(search.Handle, 0x0102, (IntPtr)'5', IntPtr.Zero); // WM_CHAR
+                        Check(takes == 3 && search.Text.Contains("5"), "ordinary digits edit query");
+                        search.Text = "数字组";
+                        Check(Command(panel, Keys.Control | Keys.D9, false) && takes == 4 && copied == matches[8].Text
+                            && modeAtTake && !panel.Visible, "Ctrl+9 takes ninth filtered result through paste callback");
+                        enabled = false;
+                        panel.ShowHistory();
+                        search.Text = "数字组";
+                        Check(search.Focus(), "copy mode search focus");
+                        Key(search, Keys.Tab);
+                        list.SelectedIndices.Clear();
+                        list.SelectedIndices.Add(10);
+                        list.EnsureVisible(10);
+                        Check(Command(panel, Keys.Control | Keys.D1, false) && takes == 5 && copied == matches[0].Text
+                            && !modeAtTake, "Ctrl+1 from list uses same selection path in copy mode");
+                        panel.ShowHistory();
+                        search.Text = "个人标签";
+                        Check(search.Focus(), "single result search focus");
+                        Command(panel, Keys.Control | Keys.D2, false);
+                        Check(takes == 5 && panel.Visible, "unavailable shortcut does not choose another row");
                     }
                     Console.WriteLine("WindowCheck passed.");
                     return 0;
@@ -178,6 +234,33 @@ namespace ClipboardShelf
             }
         }
 
+        private static void CheckCompactLayout(Form panel, ListView list, TextBox search)
+        {
+            Size originalSize = panel.Size;
+            Font originalFont = panel.Font;
+            int originalRowHeight = list.GetItemRect(0).Height;
+            using (var large = new Font(originalFont.FontFamily, originalFont.SizeInPoints * 1.5f))
+            {
+                try
+                {
+                    panel.Font = large;
+                    panel.Size = panel.MinimumSize;
+                    panel.PerformLayout();
+                    Application.DoEvents();
+                    int height = list.GetItemRect(0).Height;
+                    Check(height > originalRowHeight && height >= list.Font.Height * 2, "large-font title and snippet fit native row");
+                    Check(list.ClientSize.Height >= height && search.ClientSize.Width > list.Font.Height * 4,
+                        "search and at least one full result fit compact window");
+                }
+                finally
+                {
+                    panel.Font = originalFont;
+                    panel.Size = originalSize;
+                    panel.PerformLayout();
+                }
+            }
+        }
+
         // Preprocess like the WinForms message loop; direct unhandled keys only to this test control.
         private static void Key(Control control, Keys key)
         {
@@ -185,6 +268,15 @@ namespace ClipboardShelf
             Message message = Message.Create(control.Handle, keyDown, (IntPtr)(int)key, (IntPtr)1);
             if (!control.PreProcessMessage(ref message))
                 SendMessage(control.Handle, keyDown, message.WParam, message.LParam);
+        }
+
+        // Supply modifier flags to the form command route without synthesizing input on the desktop.
+        private static bool Command(Form form, Keys chord, bool repeat)
+        {
+            Message message = Message.Create(form.Handle, 0x0100, (IntPtr)(int)(chord & Keys.KeyCode),
+                new IntPtr(repeat ? (1 << 30) | 1 : 1));
+            MethodInfo handler = form.GetType().GetMethod("ProcessCmdKey", BindingFlags.NonPublic | BindingFlags.Instance);
+            return (bool)handler.Invoke(form, new object[] { message, chord });
         }
 
         private static T Find<T>(Control root, Predicate<T> predicate) where T : Control
