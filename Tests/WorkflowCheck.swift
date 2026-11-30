@@ -49,7 +49,7 @@ struct WorkflowCheck {
             _ = try! capture.copy(restored.content(for: clip))
             chosen = clip.text
         }, delete: restored.delete, setFavorite: restored.setFavorite, getDays: { days }, setDays: { days = $0 },
-           loadContent: restored.content)
+           loadContent: restored.content, loadThumbnail: restored.thumbnail)
         panel.configureShortcut(current: { "⌃`" }, change: { _ in })
         panel.configureAutoPaste(enabled: { paste }, change: { paste = $0 })
         panel.show()
@@ -163,6 +163,12 @@ struct WorkflowCheck {
             send(kind)
             settle()
             precondition(table.numberOfRows == 1)
+            let cell = table.view(atColumn: 0, row: 0, makeIfNecessary: true) as! HistoryResultView
+            if isImage {
+                let deadline = Date().addingTimeInterval(2)
+                while cell.imageTile.picture == nil && Date() < deadline { settle(0.02) }
+                precondition(!cell.imageTile.isHidden && cell.imageTile.picture != nil)
+            } else { precondition(cell.imageTile.isHidden && cell.imageTile.picture == nil) }
             precondition(views.compactMap { $0 as? NSButton }.contains { $0.title == "复制所选" && $0.isEnabled })
             window.makeFirstResponder(table)
             if let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 1,
