@@ -46,9 +46,10 @@ struct WorkflowCheck {
         var days = 30
         var paste = false
         let panel = HistoryPanel(search: restored.search, choose: { clip in
-            precondition(capture.copy(clip.text) != nil)
+            _ = try! capture.copy(restored.content(for: clip))
             chosen = clip.text
-        }, delete: restored.delete, setFavorite: restored.setFavorite, getDays: { days }, setDays: { days = $0 })
+        }, delete: restored.delete, setFavorite: restored.setFavorite, getDays: { days }, setDays: { days = $0 },
+           loadContent: restored.content)
         panel.configureShortcut(current: { "⌃`" }, change: { _ in })
         panel.configureAutoPaste(enabled: { paste }, change: { paste = $0 })
         panel.show()
@@ -145,6 +146,44 @@ struct WorkflowCheck {
         send(buttons.first { $0.title == "完成" }!)
         settle(0.25)
         precondition(window.attachedSheet == nil)
+        // Drive the visible type filter, native media previews and result shortcut through the panel.
+        let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 2, pixelsHigh: 2, bitsPerSample: 8,
+                                   samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
+                                   bytesPerRow: 8, bitsPerPixel: 32)!
+        let png = rep.representation(using: .png, properties: [:])!
+        try restored.record(.image(ClipImage(data: png)), at: now)
+        let syntheticFiles = [db, directory]
+        try restored.record(.files(syntheticFiles), at: now)
+        query.stringValue = ""
+        panel.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: query))
+        let kind = views.compactMap { $0 as? NSPopUpButton }.first { $0.itemTitles.contains("图片") }!
+        let previewButton = views.compactMap { $0 as? NSButton }.first { $0.title == "预览" }!
+        for isImage in [true, false] {
+            kind.selectItem(withTitle: isImage ? "图片" : "文件")
+            send(kind)
+            settle()
+            precondition(table.numberOfRows == 1)
+            precondition(views.compactMap { $0 as? NSButton }.contains { $0.title == "复制所选" && $0.isEnabled })
+            window.makeFirstResponder(table)
+            if let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 1,
+                                            windowNumber: window.windowNumber, context: nil, characters: " ",
+                                            charactersIgnoringModifiers: " ", isARepeat: false, keyCode: 49) {
+                table.keyDown(with: event)
+            } else { preconditionFailure("could not construct preview key") }
+            settle(0.25)
+            let preview = window.attachedSheet!
+            if isImage {
+                precondition(allViews(preview.contentView!).compactMap { $0 as? NSImageView }.contains { $0.image?.isValid == true })
+            } else {
+                let text = allViews(preview.contentView!).compactMap { $0 as? NSTextView }.first!.string
+                precondition(syntheticFiles.allSatisfy { text.contains($0.path) })
+            }
+            send(allViews(preview.contentView!).compactMap { $0 as? NSButton }.first { $0.title == "关闭" }!)
+            settle(0.25)
+            precondition(window.attachedSheet == nil && previewButton.isEnabled && route(key("1")))
+            if isImage { precondition(board.data(forType: .png) == png) }
+            else { precondition(board.pasteboardItems?.compactMap { $0.string(forType: .fileURL) } == syntheticFiles.map(\.absoluteString)) }
+        }
         print("Passed isolated history, highlights, scoped ⌘1–9, IME guard, settings and nested shortcut recording.")
     }
 }
