@@ -147,9 +147,9 @@ struct WorkflowCheck {
         settle(0.25)
         precondition(window.attachedSheet == nil)
         // Drive the visible type filter, native media previews and result shortcut through the panel.
-        let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 2, pixelsHigh: 2, bitsPerSample: 8,
+        let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 1280, pixelsHigh: 720, bitsPerSample: 8,
                                    samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB,
-                                   bytesPerRow: 8, bitsPerPixel: 32)!
+                                   bytesPerRow: 0, bitsPerPixel: 32)!
         let png = rep.representation(using: .png, properties: [:])!
         try restored.record(.image(ClipImage(data: png)), at: now)
         let syntheticFiles = [db, directory]
@@ -173,6 +173,7 @@ struct WorkflowCheck {
             settle(0.25)
             let preview = window.attachedSheet!
             if isImage {
+                precondition(preview.frame.width <= window.frame.width && preview.frame.height <= window.frame.height)
                 precondition(allViews(preview.contentView!).compactMap { $0 as? NSImageView }.contains { $0.image?.isValid == true })
             } else {
                 let text = allViews(preview.contentView!).compactMap { $0 as? NSTextView }.first!.string
