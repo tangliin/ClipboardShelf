@@ -4,7 +4,7 @@
 
 [下载最新版](https://github.com/tangliin/ClipboardShelf/releases/latest) · [版本说明](https://github.com/tangliin/ClipboardShelf/releases) · [反馈与建议](https://github.com/tangliin/ClipboardShelf/issues)
 
-![拾贴 1.5 的 macOS 主面板，展示图片、文件和文字等示例记录](preview.png)
+![拾贴 1.5.1 的 macOS 历史列表，图片记录直接显示缩略图](preview.png)
 
 ## Windows 版
 
@@ -19,6 +19,10 @@ Windows 10 / 11 用户可在同一个发布页下载 **Windows-Setup.exe**，或
 从旧版升级时，先在菜单栏退出旧版，再用新版本替换「应用程序」中的「拾贴」。首次打开会自动升级本地数据库，原有历史、保留天数和快捷键会沿用。
 
 本应用使用本地临时签名，未经 Apple Developer ID 签名和公证。首次打开下载的版本时，macOS 可能提示无法验证开发者。你可以查看 Apple 对该提示的说明，也可以按下文从源码构建。[Apple 支持：在 Mac 上安全地打开 App](https://support.apple.com/zh-cn/102445)
+
+## 1.5.1 的新功能
+
+图片记录会在历史列表中显示缩略图。按原比例浏览横图或竖图，选中后按空格查看大图，回车或双击可取用原图。旧版已经保存的图片同样支持预览。
 
 ## 1.5 的新功能
 
@@ -66,7 +70,7 @@ Windows 10 / 11 用户可在同一个发布页下载 **Windows-Setup.exe**，或
 | --- | --- |
 | `bash ./build.sh` | 生成 `build/拾贴.app`，可直接打开 |
 | `bash ./test.sh` | 运行剪贴板读取、历史存储和快捷键测试 |
-| `bash ./package.sh` | 生成通用安装包 `build/ClipboardShelf-1.5-universal.dmg` |
+| `bash ./package.sh` | 生成通用安装包 `build/ClipboardShelf-1.5.1-universal.dmg` |
 
 ## 提意见或报告问题
 
