@@ -17,19 +17,27 @@ namespace ClipboardShelf
         private readonly DateTimePicker start = new DateTimePicker();
         private readonly DateTimePicker end = new DateTimePicker();
         private readonly FlowLayoutPanel range = MakeRow();
-        private readonly ListView list = new ListView();
+        private readonly ListView list = new ResultList();
         private readonly Label status = new Label();
         private readonly Button star = MakeButton("收藏");
         private readonly Button rename = MakeButton("命名");
         private readonly Button preview = MakeButton("全文预览");
         private readonly Button remove = MakeButton("删除");
         private readonly Button use = MakeButton("复制所选");
-        private readonly CheckBox autoPaste = new CheckBox();
+        private readonly ImageList rowHeight = new ImageList();
+        private readonly Label searchLabel = MakeLabel("搜索");
+        private Font titleFont;
+        private int titleLineHeight;
+        private int detailLineHeight;
+        private static readonly Color Jade = Color.FromArgb(26, 96, 77);
+        private static readonly Color Ink = Color.FromArgb(32, 41, 39);
+        private static readonly Color Muted = Color.FromArgb(77, 92, 86);
+        private ResultSearch resultSearch = new ResultSearch("");
+        private readonly Dictionary<int, ResultRow> displayRows = new Dictionary<int, ResultRow>();
         private readonly Label pasteHelp = new Label();
         private const string PasteExplanation = "无法自动粘贴时，可在原输入框按 Ctrl+V。";
         private Func<bool> readAutoPaste;
         private Action<bool> changeAutoPaste;
-        private bool syncingAutoPaste;
         private string nextPasteHint;
         private List<Clip> rows = new List<Clip>();
         private bool adjustingRange;
@@ -44,17 +52,21 @@ namespace ClipboardShelf
             Font = SystemFonts.MessageBoxFont;
             AutoScaleMode = AutoScaleMode.Font;
             AutoScaleDimensions = new SizeF(6F, 13F);
-            ClientSize = new Size(710, 466);
-            MinimumSize = new Size(570, 355);
+            titleFont = HeadingFont(Font);
+            titleLineHeight = titleFont.Height;
+            detailLineHeight = Font.Height;
+            ClientSize = new Size(742, 520);
+            BackColor = SystemInformation.HighContrast ? SystemColors.Control : Color.FromArgb(245, 248, 246);
+            MinimumSize = new Size(560, 350);
             StartPosition = FormStartPosition.CenterScreen;
             ShowInTaskbar = false;
 
             var body = new TableLayoutPanel();
             body.Dock = DockStyle.Fill;
-            body.Padding = new Padding(10);
+            body.Padding = new Padding(14, 11, 14, 9);
             body.ColumnCount = 1;
             body.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            body.RowCount = 8;
+            body.RowCount = 7;
             for (int row = 0; row < body.RowCount; ++row)
                 body.RowStyles.Add(row == 3 ? new RowStyle(SizeType.Percent, 100) : new RowStyle(SizeType.AutoSize));
             Controls.Add(body);
@@ -62,15 +74,21 @@ namespace ClipboardShelf
             var searchBar = new TableLayoutPanel();
             searchBar.AutoSize = true;
             searchBar.Dock = DockStyle.Top;
-            searchBar.ColumnCount = 2;
+            searchBar.ColumnCount = 3;
             searchBar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
             searchBar.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            searchBar.Controls.Add(MakeLabel("搜索"), 0, 0);
+            searchBar.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+            searchLabel.Font = titleFont;
+            searchLabel.ForeColor = SystemInformation.HighContrast ? SystemColors.ControlText : Jade;
+            searchLabel.Margin = new Padding(0, 2, 9, 2);
+            searchBar.Controls.Add(searchLabel, 0, 0);
             search.AccessibleName = "搜索内容或收藏名称";
             search.Dock = DockStyle.Fill;
             searchBar.Controls.Add(search, 1, 0);
             Button options = MakeButton("设置…");
-            options.AccessibleName = "设置快捷键和保留天数";
+            options.AccessibleName = "设置";
+            options.AccessibleDescription = "全局快捷键、历史保留与粘贴方式";
+            searchBar.Controls.Add(options, 2, 0);
             options.Click += delegate { this.settings(); RefreshHistory(); };
             searchBar.TabIndex = 0;
             body.Controls.Add(searchBar, 0, 0);
@@ -101,14 +119,20 @@ namespace ClipboardShelf
             list.TabIndex = 1;
             list.View = View.Details;
             list.AccessibleName = "剪贴板历史记录";
-            list.HeaderStyle = ColumnHeaderStyle.Nonclickable;
+            list.HeaderStyle = ColumnHeaderStyle.None;
             list.FullRowSelect = true;
             list.MultiSelect = false;
             list.HideSelection = false;
             list.VirtualMode = true;
-            list.Columns.Add("内容");
-            list.Columns.Add("类型");
-            list.Columns.Add("复制时间");
+            list.BorderStyle = BorderStyle.FixedSingle;
+            list.BackColor = SystemColors.Window;
+            list.Columns.Add("记录");
+            rowHeight.ImageSize = new Size(1, Math.Min(256, titleLineHeight + detailLineHeight + Font.Height));
+            list.SmallImageList = rowHeight;
+            list.OwnerDraw = true;
+            list.DrawSubItem += DrawResult;
+            list.HandleCreated += delegate { UpdateRowMetrics(); };
+            list.FontChanged += delegate { UpdateRowMetrics(); };
             list.RetrieveVirtualItem += RetrieveRow;
             list.SelectedIndexChanged += delegate { UpdateButtons(); };
             list.SizeChanged += delegate { ResizeColumns(); };
@@ -120,9 +144,17 @@ namespace ClipboardShelf
             };
             body.Controls.Add(list, 0, 3);
 
+            if (!SystemInformation.HighContrast)
+            {
+                use.FlatStyle = FlatStyle.Flat;
+                use.UseVisualStyleBackColor = false;
+                use.BackColor = Jade;
+                use.ForeColor = Color.White;
+                use.FlatAppearance.BorderColor = Jade;
+            }
             var actions = MakeRow();
             actions.TabIndex = 2;
-            actions.Controls.AddRange(new Control[] { star, rename, preview, remove, use, options });
+            actions.Controls.AddRange(new Control[] { use, preview, star, rename, remove });
             star.Click += delegate { ToggleFavorite(); };
             rename.Click += delegate { RenameFavorite(); };
             preview.Click += delegate { PreviewSelection(); };
@@ -130,25 +162,17 @@ namespace ClipboardShelf
             use.Click += delegate { UseSelection(); };
             body.Controls.Add(actions, 0, 4);
 
-            autoPaste.Text = "取用后粘贴到原输入框";
-            autoPaste.AccessibleDescription = "回车、双击或点击按钮取用时生效。";
-            autoPaste.AutoSize = true;
-            autoPaste.TabIndex = 5;
-            autoPaste.Visible = false;
-            autoPaste.CheckedChanged += AutoPasteChanged;
-            body.Controls.Add(autoPaste, 0, 5);
             pasteHelp.AutoSize = true;
             pasteHelp.Dock = DockStyle.Fill;
             pasteHelp.AccessibleName = "粘贴提示";
-            pasteHelp.Text = PasteExplanation;
             pasteHelp.Visible = false;
-            body.Controls.Add(pasteHelp, 0, 6);
+            body.Controls.Add(pasteHelp, 0, 5);
 
             status.Dock = DockStyle.Fill;
             status.AutoSize = true;
             status.AccessibleName = "操作状态";
             status.Margin = new Padding(3, 4, 3, 2);
-            body.Controls.Add(status, 0, 7);
+            body.Controls.Add(status, 0, 6);
 
             search.TextChanged += delegate { if (Visible) LoadRows(false); };
             scope.SelectedIndexChanged += delegate { LoadRows(false); };
@@ -190,36 +214,45 @@ namespace ClipboardShelf
             readAutoPaste = enabled;
             changeAutoPaste = change;
             SyncAutoPaste();
-            autoPaste.Visible = true;
-            pasteHelp.Visible = true;
         }
 
         public void ShowPasteHint(string message)
         {
             if (IsDisposed) return;
-            if (Visible) pasteHelp.Text = message;
+            if (Visible) SetPasteHint(message);
             else nextPasteHint = message;
         }
 
-        private void SyncAutoPaste()
+        private void SetPasteHint(string message)
         {
-            syncingAutoPaste = true;
-            try
-            {
-                autoPaste.Checked = readAutoPaste != null && readAutoPaste();
-                use.Text = autoPaste.Checked ? "粘贴所选" : "复制所选";
-            }
-            finally { syncingAutoPaste = false; }
+            pasteHelp.Text = message ?? "";
+            pasteHelp.Visible = !String.IsNullOrEmpty(message);
         }
 
-        private void AutoPasteChanged(object sender, EventArgs e)
+        private bool AutoPasteEnabled { get { return readAutoPaste != null && readAutoPaste(); } }
+
+        private void SyncAutoPaste()
         {
-            if (syncingAutoPaste || changeAutoPaste == null) return;
-            pasteHelp.Text = PasteExplanation;
-            try { changeAutoPaste(autoPaste.Checked); }
-            catch (Exception ex) { pasteHelp.Text = "无法保存自动粘贴设置：" + ex.Message; }
-            SyncAutoPaste();
-            if (rows.Count > 0) ShowResultCount();
+            use.Text = AutoPasteEnabled ? "粘贴所选" : "复制所选";
+        }
+
+        internal CheckBox CreatePasteOption(Label feedback)
+        {
+            var option = new CheckBox { Text = "取用后粘贴到原输入框", AutoSize = true, Checked = AutoPasteEnabled,
+                AccessibleDescription = PasteExplanation };
+            bool restoring = false;
+            option.CheckedChanged += delegate
+            {
+                if (restoring) return;
+                try { changeAutoPaste(option.Checked); feedback.Text = "粘贴方式已保存。"; }
+                catch (Exception ex) { feedback.Text = "无法保存自动粘贴设置：" + ex.Message; }
+                restoring = true;
+                try { option.Checked = AutoPasteEnabled; }
+                finally { restoring = false; }
+                SyncAutoPaste();
+                if (rows.Count > 0) ShowResultCount();
+            };
+            return option;
         }
 
         public void ShowHistory()
@@ -233,7 +266,7 @@ namespace ClipboardShelf
             if (!Visible)
             {
                 search.Clear();
-                pasteHelp.Text = nextPasteHint ?? PasteExplanation;
+                SetPasteHint(nextPasteHint);
                 nextPasteHint = null;
             }
             SyncAutoPaste();
@@ -307,6 +340,8 @@ namespace ClipboardShelf
                 {
                     list.SelectedIndices.Clear();
                     rows = next;
+                    resultSearch = new ResultSearch(search.Text);
+                    displayRows.Clear();
                     list.VirtualListSize = rows.Count;
                     if (rows.Count > 0)
                     {
@@ -319,6 +354,7 @@ namespace ClipboardShelf
                     list.Invalidate();
                 }
                 finally { list.EndUpdate(); }
+                ResizeColumns();
                 UpdateButtons();
                 ShowResultCount();
             }
@@ -340,33 +376,136 @@ namespace ClipboardShelf
                 return;
             }
             Clip clip = rows[e.ItemIndex];
-            string text = Excerpt(clip.Text, 240);
-            string alias = String.IsNullOrEmpty(clip.Name) ? "" : Excerpt(clip.Name, 80) + " · ";
-            string content = (clip.Favorite ? "★ " + alias : "") + text;
-            e.Item = new ListViewItem(new string[] { content, clip.IsLink ? "链接" : "文本",
-                clip.CopiedUtc.ToLocalTime().ToString("g") });
-        }
-
-        private static string Excerpt(string value, int limit)
-        {
-            string text = value ?? "";
-            if (text.Length > limit)
+            ResultRow result;
+            if (!displayRows.TryGetValue(e.ItemIndex, out result))
             {
-                if (Char.IsHighSurrogate(text[limit - 1])) limit--;
-                text = text.Substring(0, limit) + "…";
+                result = resultSearch.Row(clip.Text, clip.Name);
+                if (displayRows.Count >= 256) displayRows.Clear();
+                displayRows[e.ItemIndex] = result;
             }
-            return text.Replace("\r\n", " ↵ ").Replace("\r", " ↵ ").Replace("\n", " ↵ ").Replace('\t', ' ');
+            // Keep the native item's accessible text meaningful even when custom drawing is active.
+            string description = (e.ItemIndex + 1) + ". " + (clip.Favorite ? "收藏　" : "") + result.Title
+                + (String.IsNullOrEmpty(result.Snippet) ? "" : "　" + result.Snippet) + "　"
+                + (clip.IsLink ? "链接" : "文本") + "　" + clip.CopiedUtc.ToLocalTime().ToString("g");
+            e.Item = new ListViewItem(description) { Tag = result };
         }
 
         private void ResizeColumns()
         {
-            if (list.Columns.Count < 3) return;
-            int timeWidth = TextRenderer.MeasureText(DateTime.Now.ToString("g") + "    ", list.Font).Width;
-            int kindWidth = TextRenderer.MeasureText("链接    ", list.Font).Width;
-            list.Columns[2].Width = timeWidth;
-            list.Columns[1].Width = kindWidth;
-            list.Columns[0].Width = Math.Max(50, list.ClientSize.Width - timeWidth - kindWidth
-                - SystemInformation.VerticalScrollBarWidth - 3);
+            int width = Math.Max(1, list.ClientSize.Width - 1);
+            if (list.Columns.Count != 0 && list.Columns[0].Width != width) list.Columns[0].Width = width;
+        }
+
+        private static Font HeadingFont(Font basis)
+        {
+            return new Font(basis.FontFamily, basis.SizeInPoints + 0.8f, basis.Style | FontStyle.Bold,
+                GraphicsUnit.Point, basis.GdiCharSet);
+        }
+
+        private void UpdateRowMetrics()
+        {
+            if (!list.IsHandleCreated || list.Disposing || Disposing) return;
+            var old = titleFont;
+            titleFont = HeadingFont(list.Font);
+            searchLabel.Font = titleFont;
+            old.Dispose();
+            using (Graphics g = list.CreateGraphics())
+            {
+                const TextFormatFlags measure = TextFormatFlags.NoPadding | TextFormatFlags.SingleLine | TextFormatFlags.NoPrefix;
+                titleLineHeight = TextRenderer.MeasureText(g, "国Ag", titleFont, Size.Empty, measure).Height;
+                detailLineHeight = TextRenderer.MeasureText(g, "国Ag", list.Font, Size.Empty, measure).Height;
+                int height = Math.Min(256, titleLineHeight + detailLineHeight + (int)Math.Ceiling(10 * g.DpiY / 96));
+                if (rowHeight.ImageSize.Height != height) rowHeight.ImageSize = new Size(1, height);
+            }
+            list.Invalidate();
+        }
+
+        private static string RowTime(DateTime local)
+        {
+            if (local.Date == DateTime.Today) return "今天 " + local.ToString("HH:mm");
+            if (local.Date == DateTime.Today.AddDays(-1)) return "昨天 " + local.ToString("HH:mm");
+            return local.ToString(local.Year == DateTime.Today.Year ? "MM-dd HH:mm" : "yyyy-MM-dd HH:mm");
+        }
+
+        private const TextFormatFlags LineFlags = TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding |
+            TextFormatFlags.SingleLine | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis |
+            TextFormatFlags.PreserveGraphicsClipping;
+
+        private void DrawResult(object sender, DrawListViewSubItemEventArgs e)
+        {
+            if (e.ItemIndex < 0 || e.ItemIndex >= rows.Count) return;
+            ResultRow result = e.Item.Tag as ResultRow;
+            if (result == null) return;
+            Clip clip = rows[e.ItemIndex];
+            bool selected = list.SelectedIndices.Contains(e.ItemIndex);
+            bool contrast = SystemInformation.HighContrast;
+            Color background = selected ? (contrast ? SystemColors.Highlight : Color.FromArgb(223, 239, 231)) : SystemColors.Window;
+            Color foreground = contrast ? (selected ? SystemColors.HighlightText : SystemColors.WindowText) : Ink;
+            Color secondary = contrast ? foreground : Muted;
+            Rectangle r = e.Bounds;
+            using (var brush = new SolidBrush(background)) e.Graphics.FillRectangle(brush, r);
+            if (selected && !contrast)
+                using (var brush = new SolidBrush(Jade)) e.Graphics.FillRectangle(brush, r.X, r.Y, 3, r.Height);
+
+            int gap = Math.Max(6, Font.Height / 2);
+            int rankWidth = Math.Max(2 * Font.Height, TextRenderer.MeasureText((e.ItemIndex + 1).ToString(), list.Font).Width);
+            var number = new Rectangle(r.X + gap, r.Y, rankWidth, r.Height);
+            TextRenderer.DrawText(e.Graphics, (e.ItemIndex + 1).ToString(), list.Font, number,
+                contrast ? foreground : (e.ItemIndex < 9 ? Jade : Muted), LineFlags | TextFormatFlags.HorizontalCenter);
+            string when = RowTime(clip.CopiedUtc.ToLocalTime());
+            string type = (clip.Favorite ? "★ 收藏 · " : "") + (clip.IsLink ? "链接" : "文本");
+            int timeWidth = Math.Max(TextRenderer.MeasureText(e.Graphics, when, list.Font, Size.Empty, TextFormatFlags.NoPadding).Width,
+                TextRenderer.MeasureText(e.Graphics, type, list.Font, Size.Empty, TextFormatFlags.NoPadding).Width) + gap;
+            int right = r.Right - gap;
+            int itemX = number.Right + gap;
+            int itemWidth = Math.Max(1, right - timeWidth - gap - itemX);
+            int titleY = r.Y + (r.Height - titleLineHeight - detailLineHeight) / 2;
+            int detailY = titleY + titleLineHeight + 1;
+            int textY = String.IsNullOrEmpty(result.Snippet) ? r.Y + (r.Height - titleLineHeight) / 2 : titleY;
+            DrawLine(e.Graphics, new Rectangle(itemX, textY, itemWidth, titleLineHeight + 1),
+                result.Title, result.TitleMatches, titleFont, foreground, contrast, selected);
+            DrawLine(e.Graphics, new Rectangle(itemX, detailY, itemWidth, detailLineHeight + 1),
+                result.Snippet, result.SnippetMatches, list.Font, secondary, contrast, selected);
+            var meta = new Rectangle(right - timeWidth, titleY, timeWidth, titleLineHeight);
+            TextRenderer.DrawText(e.Graphics, when, list.Font, meta, secondary, LineFlags | TextFormatFlags.Right);
+            meta.Y = detailY;
+            meta.Height = detailLineHeight;
+            TextRenderer.DrawText(e.Graphics, type, list.Font, meta, secondary, LineFlags | TextFormatFlags.Right);
+            if (selected && list.Focused) ControlPaint.DrawFocusRectangle(e.Graphics, Rectangle.Inflate(r, -1, -1), foreground, background);
+        }
+
+        private static void DrawLine(Graphics graphics, Rectangle rect, string text, List<MatchSpan> matches,
+                                     Font font, Color foreground, bool contrast, bool selected)
+        {
+            if (String.IsNullOrEmpty(text)) return;
+            int pos = 0;
+            foreach (MatchSpan span in matches)
+            {
+                if (span.Start > pos) DrawPart(graphics, ref rect, text.Substring(pos, span.Start - pos), font, foreground, Color.Empty);
+                if (rect.Width <= 0) return;
+                Color hitBg = contrast ? (selected ? SystemColors.Window : SystemColors.Highlight) : Color.FromArgb(246, 225, 155);
+                Color hitFg = contrast ? (selected ? SystemColors.WindowText : SystemColors.HighlightText) : Ink;
+                DrawPart(graphics, ref rect, text.Substring(span.Start, span.Length), font, hitFg, hitBg);
+                pos = span.Start + span.Length;
+            }
+            if (pos < text.Length) DrawPart(graphics, ref rect, text.Substring(pos), font, foreground, Color.Empty);
+        }
+
+        private static void DrawPart(Graphics graphics, ref Rectangle left, string text, Font font, Color ink, Color fill)
+        {
+            if (left.Width <= 0) return;
+            Size size = TextRenderer.MeasureText(graphics, text, font, Size.Empty, TextFormatFlags.NoPadding | TextFormatFlags.NoPrefix | TextFormatFlags.SingleLine);
+            int width = Math.Min(left.Width, size.Width);
+            var run = new Rectangle(left.X, left.Y, width, left.Height);
+            if (!fill.IsEmpty) using (var brush = new SolidBrush(fill)) graphics.FillRectangle(brush, run);
+            TextRenderer.DrawText(graphics, text, font, run, ink, LineFlags);
+            left.X += width;
+            left.Width -= width;
+        }
+
+        private sealed class ResultList : ListView
+        {
+            internal ResultList() { DoubleBuffered = true; }
         }
 
         private void UpdateButtons()
@@ -380,9 +519,9 @@ namespace ClipboardShelf
 
         private void ShowResultCount()
         {
-            string action = autoPaste.Checked ? "回车粘贴到原输入框。" : "回车复制。";
+            string action = AutoPasteEnabled ? "回车粘贴" : "回车复制";
             SetStatus(rows.Count == 0 ? "没有匹配的记录。" :
-                rows.Count + " 条记录　·　Tab 进入列表，空格预览，" + action, false);
+                rows.Count + " 条记录　·　" + action + "　·　Ctrl+1–9 取用　·　Tab 进入列表，空格预览", false);
         }
 
         private void SetStatus(string text, bool error)
@@ -536,16 +675,31 @@ namespace ClipboardShelf
         protected override bool ProcessCmdKey(ref Message msg, Keys keyData)
         {
             if (search.Focused && search.Composing) return base.ProcessCmdKey(ref msg, keyData);
+            if ((keyData & Keys.Modifiers) == Keys.Control && TryTakeNumber(keyData & Keys.KeyCode, (msg.LParam.ToInt64() & (1L << 30)) != 0))
+                return true;
             if (keyData == Keys.Escape && !calendarOpen && !period.DroppedDown && !scope.DroppedDown && !kind.DroppedDown)
             {
                 Hide();
                 return true;
             }
-            if ((keyData == Keys.Down || keyData == Keys.Tab) && search.Focused && Selected != null)
+            if (search.Focused && rows.Count > 0)
             {
-                list.Focus();
-                list.EnsureVisible(list.SelectedIndices[0]);
-                return true;
+                int current = list.SelectedIndices.Count == 0 ? 0 : list.SelectedIndices[0];
+                if (keyData == Keys.Up || keyData == Keys.Down)
+                {
+                    int next = Math.Max(0, Math.Min(rows.Count - 1, current + (keyData == Keys.Down ? 1 : -1)));
+                    list.SelectedIndices.Clear();
+                    list.SelectedIndices.Add(next);
+                    list.Items[next].Focused = true;
+                    list.EnsureVisible(next);
+                    return true;
+                }
+                if (keyData == Keys.Tab)
+                {
+                    list.Focus();
+                    list.EnsureVisible(current);
+                    return true;
+                }
             }
             if (keyData == Keys.Enter && (search.Focused || list.Focused))
             {
@@ -558,6 +712,27 @@ namespace ClipboardShelf
                 return true;
             }
             return base.ProcessCmdKey(ref msg, keyData);
+        }
+
+        internal bool TryTakeNumber(Keys key, bool isRepeat)
+        {
+            int index;
+            if (key >= Keys.D1 && key <= Keys.D9) index = (int)key - (int)Keys.D1;
+            else if (key >= Keys.NumPad1 && key <= Keys.NumPad9) index = (int)key - (int)Keys.NumPad1;
+            else return false;
+            if (!Visible || !Enabled || (!search.Focused && !list.Focused)) return false;
+            if (!isRepeat && !search.Composing && index < rows.Count) UseClip(rows[index]);
+            return true;
+        }
+
+        protected override void Dispose(bool disposing)
+        {
+            base.Dispose(disposing);
+            if (disposing)
+            {
+                rowHeight.Dispose();
+                titleFont.Dispose();
+            }
         }
 
         protected override void OnShown(EventArgs e)

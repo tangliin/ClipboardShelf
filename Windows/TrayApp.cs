@@ -206,6 +206,8 @@ namespace ClipboardShelf
             if (closing || id == 0 || id != hotKeyId) return;
             if (history.Visible && history.Enabled && history.ContainsFocus && settings == null)
             {
+                // Windows delivers the registered chord as WM_HOTKEY instead of a local key event.
+                if (shortcut.Modifiers == 2 && history.TryTakeNumber(shortcut.Key, false)) return;
                 history.Hide();
                 autoPaste.Dismiss();
                 return;
@@ -246,8 +248,7 @@ namespace ClipboardShelf
             {
                 var layout = new TableLayoutPanel { AutoSize = true, ColumnCount = 1, Padding = new Padding(12), Dock = DockStyle.Fill };
                 form.Controls.Add(layout);
-                layout.Controls.Add(new Label { Text = hotKeyId == 0 ? "全局快捷键（当前未启用）" : "全局快捷键", AutoSize = true });
-                var keys = new FlowLayoutPanel { AutoSize = true, WrapContents = false };
+                var keys = SettingsSection(layout, hotKeyId == 0 ? "全局快捷键（当前未启用）" : "全局快捷键");
                 var ctrl = new CheckBox { Text = "Ctrl", AutoSize = true, Checked = (shortcut.Modifiers & 2) != 0 };
                 var alt = new CheckBox { Text = "Alt", AutoSize = true, Checked = (shortcut.Modifiers & 1) != 0 };
                 var shift = new CheckBox { Text = "Shift", AutoSize = true, Checked = (shortcut.Modifiers & 4) != 0 };
@@ -258,14 +259,16 @@ namespace ClipboardShelf
                     if (((Shortcut.KeyItem)key.Items[i]).Key == shortcut.Key) key.SelectedIndex = i;
                 var applyKey = new Button { Text = "应用快捷键", AutoSize = true };
                 keys.Controls.AddRange(new Control[] { ctrl, alt, shift, win, key, applyKey });
-                layout.Controls.Add(keys);
-                layout.Controls.Add(new Label { Text = "普通记录保留天数（收藏长期保留）", AutoSize = true, Margin = new Padding(3, 12, 3, 3) });
+                var daysRow = SettingsSection(layout, "历史保留");
                 var days = new NumericUpDown { Minimum = 1, Maximum = 3650, Value = store.RetentionDays, AccessibleName = "保留天数", Width = 82 };
                 var applyDays = new Button { Text = "应用天数", AutoSize = true };
-                var daysRow = new FlowLayoutPanel { AutoSize = true };
-                daysRow.Controls.AddRange(new Control[] { days, applyDays });
-                layout.Controls.Add(daysRow);
+                daysRow.Controls.AddRange(new Control[] { days, new Label { Text = "天（收藏长期保留）",
+                    AutoSize = true, Anchor = AnchorStyles.Left }, applyDays });
                 var status = new Label { AutoSize = true, MaximumSize = new Size(420, 0) };
+                var paste = SettingsSection(layout, "粘贴方式");
+                paste.Controls.Add(history.CreatePasteOption(status));
+                paste.SetFlowBreak(paste.Controls[0], true);
+                paste.Controls.Add(new Label { Text = "无法自动粘贴时，可在原输入框按 Ctrl+V。", AutoSize = true });
                 layout.Controls.Add(status);
                 var close = new Button { Text = "关闭", DialogResult = DialogResult.Cancel, AutoSize = true };
                 layout.Controls.Add(close);
@@ -294,6 +297,17 @@ namespace ClipboardShelf
                 try { if (history.Visible) form.ShowDialog(history); else form.ShowDialog(); }
                 finally { settings = null; }
             }
+        }
+
+        private static FlowLayoutPanel SettingsSection(TableLayoutPanel layout, string title)
+        {
+            var group = new GroupBox { Text = title, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                Dock = DockStyle.Fill, Padding = new Padding(9, 5, 9, 8), Margin = new Padding(2, 3, 2, 6) };
+            var content = new FlowLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                Dock = DockStyle.Fill, WrapContents = true, Margin = Padding.Empty };
+            group.Controls.Add(content);
+            layout.Controls.Add(group);
+            return content;
         }
 
         protected override void Dispose(bool disposing)
