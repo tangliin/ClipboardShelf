@@ -3,8 +3,13 @@ import AppKit
 private final class HistoryTableView: NSTableView {
     var acceptSelection: (() -> Void)?
     var closePanel: (() -> Void)?
+    var previewSelection: (() -> Void)?
 
     override func keyDown(with event: NSEvent) {
+        if event.keyCode == 49 && event.modifierFlags.intersection([.shift, .command, .control, .option]).isEmpty {
+            if !event.isARepeat { previewSelection?() }
+            return
+        }
         switch event.keyCode {
         case 36, 76: acceptSelection?()
         case 53: closePanel?()
@@ -13,14 +18,48 @@ private final class HistoryTableView: NSTableView {
     }
 }
 
+private enum HistoryPeriod: String, CaseIterable {
+    case all = "全部日期", today = "今天", yesterday = "昨天", recent = "近7天", lastWeek = "上周", custom = "自定义日期"
+
+    func bounds(from start: Date, through end: Date) -> (Date?, Date?) {
+        var calendar = Calendar.autoupdatingCurrent
+        calendar.firstWeekday = 2 // This Chinese UI uses Monday through Sunday for “上周”.
+        let today = calendar.startOfDay(for: Date())
+        func day(_ offset: Int, from date: Date) -> Date? {
+            calendar.date(byAdding: .day, value: offset, to: date)
+        }
+        switch self {
+        case .all: return (nil, nil)
+        case .today: return (today, day(1, from: today))
+        case .yesterday: return (day(-1, from: today), today)
+        case .recent: return (day(-6, from: today), day(1, from: today))
+        case .lastWeek:
+            let thisMonday = calendar.dateInterval(of: .weekOfYear, for: today)?.start
+            return (thisMonday.flatMap { day(-7, from: $0) }, thisMonday)
+        case .custom: return (calendar.startOfDay(for: start), day(1, from: calendar.startOfDay(for: end)))
+        }
+    }
+}
+
 final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, NSSearchFieldDelegate {
-    private let search: (String, Int, Int) throws -> [Clip]
+    private let search: (String, HistoryFilter, Int, Int) throws -> [Clip]
     private let choose: (Clip) -> Void
     private let delete: (Int64) throws -> Void
+    private let setFavorite: (Int64, Bool, String) throws -> Void
+    private let preview = ClipPreview()
+    private let scope = NSSegmentedControl(labels: ["全部记录", "收藏夹"], trackingMode: .selectOne, target: nil, action: nil)
+    private let periods = NSPopUpButton()
+    private let kinds = NSPopUpButton()
+    private let customDates = NSStackView()
+    private let startDay = NSDatePicker()
+    private let endDay = NSDatePicker()
+    private let favoriteButton = NSButton(title: "收藏", target: nil, action: nil)
+    private let rename = NSButton(title: "命名", target: nil, action: nil)
+    private let previewButton = NSButton(title: "预览", target: nil, action: nil)
     private let getDays: () -> Int
     private let setDays: (Int) throws -> Void
 
-    private let window = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 640, height: 480),
+    private let window = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 690, height: 540),
                                  styleMask: [.titled, .closable, .resizable],
                                  backing: .buffered, defer: false)
     private let query = NSSearchField()
@@ -51,14 +90,16 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
     private var canLoadMore = false
     private var didPosition = false
 
-    init(search: @escaping (String, Int, Int) throws -> [Clip],
+    init(search: @escaping (String, HistoryFilter, Int, Int) throws -> [Clip],
          choose: @escaping (Clip) -> Void,
          delete: @escaping (Int64) throws -> Void,
+         setFavorite: @escaping (Int64, Bool, String) throws -> Void,
          getDays: @escaping () -> Int,
          setDays: @escaping (Int) throws -> Void) {
         self.search = search
         self.choose = choose
         self.delete = delete
+        self.setFavorite = setFavorite
         self.getDays = getDays
         self.setDays = setDays
         super.init()
@@ -97,6 +138,7 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
 
     func dismiss() {
         finishRecording()
+        preview.dismiss()
         window.orderOut(nil)
     }
 
@@ -108,7 +150,7 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
     private func buildWindow() {
         window.title = "拾贴"
         window.isReleasedWhenClosed = false
-        window.minSize = NSSize(width: 540, height: 390)
+        window.minSize = NSSize(width: 575, height: 445)
         NotificationCenter.default.addObserver(self, selector: #selector(recordingFocusLost(_:)),
                                                name: NSWindow.willCloseNotification, object: window)
         NotificationCenter.default.addObserver(self, selector: #selector(recordingFocusLost(_:)),
@@ -117,7 +159,7 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
         window.level = .floating
         window.hidesOnDeactivate = false
 
-        query.placeholderString = "搜索剪贴板历史"
+        query.placeholderString = "搜索内容或收藏名称"
         query.setAccessibilityLabel("搜索剪贴板历史")
         query.delegate = self
         query.sendsSearchStringImmediately = true
@@ -138,6 +180,7 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
         table.target = self
         table.doubleAction = #selector(acceptClickedRow)
         table.acceptSelection = { [weak self] in self?.acceptSelected() }
+        table.previewSelection = { [weak self] in self?.previewSelected() }
         table.closePanel = { [weak self] in self?.dismiss() }
         let content = NSTableColumn(identifier: NSUserInterfaceItemIdentifier("content"))
         content.title = "内容"
@@ -158,7 +201,15 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
         remove.action = #selector(removeSelected)
         copyButton.target = self
         copyButton.action = #selector(acceptSelected)
-        let items = NSStackView(views: [more, NSView(), remove, copyButton])
+        favoriteButton.target = self
+        favoriteButton.action = #selector(toggleFavorite)
+        rename.target = self
+        rename.action = #selector(renameFavorite)
+        rename.toolTip = "添加或修改收藏名称"
+        previewButton.target = self
+        previewButton.action = #selector(previewSelected)
+        previewButton.toolTip = "预览完整内容（列表中按空格）"
+        let items = NSStackView(views: [more, NSView(), favoriteButton, rename, previewButton, remove, copyButton])
         items.spacing = 8
 
         let retention = NSTextField(labelWithString: "历史保留")
@@ -188,7 +239,9 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
 
         let root = NSView()
         window.contentView = root
-        let stack = NSStackView(views: [query, scroll, items, settings, shortcutRow, status])
+        let filters = buildFilters()
+        let rows: [NSView] = [query, filters, customDates, scroll, items, settings, shortcutRow, status]
+        let stack = NSStackView(views: rows)
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 10
@@ -200,10 +253,72 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
             stack.topAnchor.constraint(equalTo: root.topAnchor, constant: 14),
             stack.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -14)
         ])
-        for view in [query, scroll, items, settings, shortcutRow, status] {
+        for view in rows {
             view.widthAnchor.constraint(equalTo: stack.widthAnchor).isActive = true
         }
         scroll.setContentHuggingPriority(.defaultLow, for: .vertical)
+    }
+
+    private func buildFilters() -> NSStackView {
+        scope.selectedSegment = 0
+        scope.setAccessibilityLabel("记录范围")
+        scope.target = self
+        scope.action = #selector(filtersChanged)
+        periods.addItems(withTitles: HistoryPeriod.allCases.map(\.rawValue))
+        periods.toolTip = "近7天包含今天。上周从周一到周日。"
+        kinds.addItems(withTitles: ["全部类型", "文本", "链接"])
+        periods.setAccessibilityLabel("日期范围")
+        kinds.setAccessibilityLabel("内容类型")
+        for menu in [periods, kinds] {
+            menu.target = self
+            menu.action = #selector(filtersChanged)
+        }
+        let filters = NSStackView(views: [scope, NSView(), periods, kinds])
+        filters.spacing = 8
+
+        for (picker, label) in [(startDay, "开始日期"), (endDay, "结束日期")] {
+            picker.datePickerStyle = .textFieldAndStepper
+            picker.datePickerElements = .yearMonthDay
+            picker.locale = Locale(identifier: "zh_CN")
+            picker.dateValue = Date()
+            picker.setAccessibilityLabel(label)
+            picker.target = self
+            picker.action = #selector(customDateChanged(_:))
+        }
+        for view in [NSTextField(labelWithString: "从"), startDay, NSTextField(labelWithString: "至"), endDay, NSView()] {
+            customDates.addArrangedSubview(view)
+        }
+        customDates.spacing = 6
+        customDates.isHidden = true
+        return filters
+    }
+
+    private var period: HistoryPeriod {
+        periods.titleOfSelectedItem.flatMap(HistoryPeriod.init(rawValue:)) ?? .all
+    }
+
+    private var filter: HistoryFilter {
+        let (start, end) = period.bounds(from: startDay.dateValue, through: endDay.dateValue)
+        let kind: ClipKind
+        switch kinds.indexOfSelectedItem {
+        case 1: kind = .text
+        case 2: kind = .link
+        default: kind = .all
+        }
+        return HistoryFilter(start: start, end: end, favoritesOnly: scope.selectedSegment == 1, kind: kind)
+    }
+
+    @objc private func filtersChanged() {
+        customDates.isHidden = period != .custom
+        load(limit: pageSize, preservingID: nil)
+    }
+
+    @objc private func customDateChanged(_ sender: NSDatePicker) {
+        if Calendar.current.compare(startDay.dateValue, to: endDay.dateValue, toGranularity: .day) == .orderedDescending {
+            if sender === startDay { endDay.dateValue = startDay.dateValue }
+            else { startDay.dateValue = endDay.dateValue }
+        }
+        filtersChanged()
     }
 
     @objc private func beginRecording() {
@@ -292,6 +407,10 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
     private func updateSelectionButtons() {
         remove.isEnabled = selected != nil
         copyButton.isEnabled = selected != nil
+        previewButton.isEnabled = selected != nil
+        favoriteButton.isEnabled = selected != nil
+        favoriteButton.title = selected?.isFavorite == true ? "取消收藏" : "收藏"
+        rename.isEnabled = selected?.isFavorite == true
     }
 
     private func note(_ message: String, error: Bool = false) {
@@ -303,19 +422,27 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
     private func load(limit: Int, preservingID: Int64?) {
         do {
             // Fetch one extra item so the last page has no redundant “more” button.
-            let results = try search(query.stringValue, limit + 1, 0)
+            let previousRow = table.selectedRow
+            let results = try search(query.stringValue, filter, limit + 1, 0)
             clips = Array(results.prefix(limit))
             canLoadMore = results.count > limit
-            let row = preservingID.flatMap { id in clips.firstIndex { $0.id == id } } ?? 0
+            let row = preservingID.flatMap { id in clips.firstIndex { $0.id == id } }
+                ?? (preservingID == nil ? 0 : min(max(0, previousRow), clips.count - 1))
             table.reloadData()
             if clips.indices.contains(row) {
                 table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
-                table.scrollRowToVisible(row)
+                if preservingID == nil { table.scrollRowToVisible(row) }
             }
             if clips.isEmpty {
-                note(query.stringValue.isEmpty ? "还没有记录。复制一段文字后，就能在这里找到。" : "没有找到匹配的记录。")
+                if !query.stringValue.isEmpty || period != .all || kinds.indexOfSelectedItem != 0 {
+                    note("没有找到匹配的记录。")
+                } else if scope.selectedSegment == 1 {
+                    note("收藏夹为空。在「全部记录」中选中一条记录，点击「收藏」。")
+                } else {
+                    note("还没有记录。复制一段文字后，就能在这里找到。")
+                }
             } else {
-                note("↑↓ 选择，回车复制，回到原应用后按 ⌘V 粘贴。")
+                note("↑↓ 选择，回车复制。Tab 进入列表，空格预览。")
             }
         } catch {
             clips.removeAll()
@@ -348,6 +475,44 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
         choose(clip)
     }
 
+    @objc private func previewSelected() {
+        guard let clip = selected, window.attachedSheet == nil else { return }
+        preview.show(text: clip.text, query: query.stringValue, from: window)
+    }
+
+    @objc private func toggleFavorite() {
+        guard let clip = selected else { return }
+        updateFavorite(id: clip.id, favorite: !clip.isFavorite, name: "")
+    }
+
+    @objc private func renameFavorite() {
+        guard let clip = selected, clip.isFavorite, window.attachedSheet == nil else { return }
+        let alert = NSAlert()
+        alert.messageText = "收藏名称"
+        alert.informativeText = "可以按名称搜索这条收藏，留空则只显示原文。"
+        let name = NSTextField(string: clip.favoriteName)
+        name.frame = NSRect(x: 0, y: 0, width: 300, height: 24)
+        name.setAccessibilityLabel("收藏名称")
+        alert.accessoryView = name
+        alert.addButton(withTitle: "保存")
+        alert.addButton(withTitle: "取消")
+        alert.window.initialFirstResponder = name
+        alert.beginSheetModal(for: window) { [weak self] choice in
+            guard choice == .alertFirstButtonReturn else { return }
+            self?.updateFavorite(id: clip.id, favorite: true,
+                                 name: name.stringValue.trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+    }
+
+    private func updateFavorite(id: Int64, favorite: Bool, name: String) {
+        do {
+            try setFavorite(id, favorite, name)
+            refresh()
+        } catch {
+            note("更新收藏失败：" + error.localizedDescription, error: true)
+        }
+    }
+
     @objc private func removeSelected() {
         guard let clip = selected else { return }
         do {
@@ -368,7 +533,7 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
         if days < getDays() {
             let warning = NSAlert()
             warning.messageText = "将历史保留期缩短为 \(days) 天？"
-            warning.informativeText = "早于保留期限的记录会被清除，无法恢复。"
+            warning.informativeText = "早于保留期限的未收藏记录会被清除，无法恢复。收藏会继续保留。"
             warning.addButton(withTitle: "取消")
             warning.addButton(withTitle: "缩短保留期")
             warning.beginSheetModal(for: window) { [weak self] choice in
@@ -405,7 +570,9 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
         if identifier.rawValue == "content" {
             // Bound rendering cost while keeping the complete text available to copy.
             let preview = String(clip.text.prefix(400))
-            field.stringValue = preview.components(separatedBy: .newlines).joined(separator: " ↵ ")
+            let excerpt = preview.components(separatedBy: .newlines).joined(separator: " ↵ ")
+            let name = clip.favoriteName.isEmpty ? "" : String(clip.favoriteName.prefix(120)) + " · "
+            field.stringValue = (clip.isFavorite ? "★ " + name : "") + excerpt
         } else {
             field.stringValue = dateFormatter.string(from: clip.copiedAt)
         }
@@ -429,6 +596,10 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
                 table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
                 table.scrollRowToVisible(row)
             }
+        case #selector(NSResponder.insertTab(_:)):
+            guard selected != nil else { return false }
+            window.makeFirstResponder(table)
+            table.scrollRowToVisible(table.selectedRow)
         case #selector(NSResponder.insertNewline(_:)): acceptSelected()
         case #selector(NSResponder.cancelOperation(_:)): dismiss()
         default: return false

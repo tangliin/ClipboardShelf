@@ -39,12 +39,15 @@ private final class ShelfApp: NSObject, NSApplicationDelegate {
                 self.panel.refresh()
             } catch { self.reportStorageError(error) }
         }
-        panel = HistoryPanel(search: { [unowned self] query, limit, offset in
-            try store.search(query, limit: limit, offset: offset)
+        panel = HistoryPanel(search: { [unowned self] query, filter, limit, offset in
+            try store.search(query, filter: filter, limit: limit, offset: offset)
         }, choose: { [weak self] clip in
             self?.select(clip)
         }, delete: { [unowned self] id in
             try store.delete(id: id)
+        }, setFavorite: { [unowned self] id, favorite, name in
+            try store.setFavorite(id: id, favorite: favorite, name: name)
+            if !favorite { try prune(days: retentionDays) }
         }, getDays: { [unowned self] in retentionDays }, setDays: { [unowned self] days in
             try prune(days: days)
             prefs.set(days, forKey: "RetentionDays")
@@ -149,6 +152,7 @@ private final class ShelfApp: NSObject, NSApplicationDelegate {
         let menu = NSMenu()
         for (title, selector) in [("打开历史   \(shortcutLabel)", #selector(openHistory)),
                                   (paused ? "继续记录" : "暂停记录", #selector(togglePause)),
+                                  ("反馈与建议…", #selector(openFeedback)),
                                   ("退出拾贴", #selector(quitApp))] {
             let item = menu.addItem(withTitle: title, action: selector, keyEquivalent: "")
             item.target = self
@@ -199,6 +203,12 @@ private final class ShelfApp: NSObject, NSApplicationDelegate {
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         if panel != nil { openHistory() }
         return true
+    }
+
+    @objc private func openFeedback() {
+        if let url = URL(string: "https://github.com/tangliin/ClipboardShelf/issues") {
+            NSWorkspace.shared.open(url)
+        }
     }
 
     @objc private func quitApp() { NSApp.terminate(nil) }
