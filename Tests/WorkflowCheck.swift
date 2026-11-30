@@ -37,7 +37,7 @@ struct WorkflowCheck {
         RunLoop.main.run(until: Date().addingTimeInterval(0.8))
         var chosen: String?
         let panel = HistoryPanel(search: restored.search, choose: { clip in
-            precondition(capture.copy(clip.text))
+            precondition(capture.copy(clip.text) != nil)
             chosen = clip.text
         }, delete: restored.delete, setFavorite: restored.setFavorite, getDays: { 30 }, setDays: { _ in })
         panel.show()
