@@ -208,6 +208,10 @@ namespace ClipboardShelf
                                 panel.Hide();
                             }
                         }
+                        // Ordinary history takes exercise recency in copy mode, independently of the
+                        // queue's enabled-auto-paste fixture and its target-field assertions.
+                        using (var recencyTray = new TrayApp(Path.Combine(temp, "recency-tray")))
+                            CheckRecentPanel(recencyTray, source, pid);
                         stage = "ordered manual paste through the production tray listener";
                         CheckQueueSession(Path.Combine(temp, "queue-tray"), source, pid);
                         Console.WriteLine("Passed Windows two-process clipboard capture, privacy markers, physical hotkey registration, native paste, password and changed-focus fallback.");
@@ -242,7 +246,6 @@ namespace ClipboardShelf
                 var listener = TrayField<Listener>(tray, "window");
                 Call(source, GrantForeground);
                 CheckSettingsDialog(tray);
-                CheckRecentPanel(tray, source, pid);
                 FocusSource(source, pid, 0, true);
                 command.PerformClick();
                 Need(queue.Collecting && queue.Total == 0, "start requires future copies");
@@ -258,6 +261,7 @@ namespace ClipboardShelf
                 Clipboard.SetText("final segment");
                 WaitFor(delegate { return queue.Total == 3; }, "listener captures the last external revision", 2500);
                 Clip beforeTake = store.Search("第一段", null, null, false, 0)[0];
+                Need((Call(source, State) & Empty) != 0, "target field starts empty immediately before the queue take");
                 command.PerformClick();
                 Need(store.Search("", null, null, false, 0)[0].Id == beforeTake.Id &&
                     store.Find(beforeTake.Id).CopiedUtc > beforeTake.CopiedUtc, "taking a queued item updates exactly that history record");
