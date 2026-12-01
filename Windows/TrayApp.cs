@@ -88,7 +88,12 @@ namespace ClipboardShelf
             autoPasteEnabled = File.Exists(autoPastePath);
             history.ConfigureAutoPaste(delegate { return autoPasteEnabled; }, SetAutoPaste);
             ocr = new ImageOcrIndexer(store);
-            history.ConfigureOcr(delegate { return ocr.Status; }, delegate(string text) { MediaClipboard.WriteText(text); });
+            history.SetClipboardSync(SyncClipboard);
+            history.ConfigureOcr(delegate { return ocr.Status; }, delegate(string text)
+            {
+                if (!SyncClipboard()) throw new InvalidOperationException("正在读取最新复制，请稍后再试。");
+                MediaClipboard.WriteText(text);
+            });
             history.ConfigureQueue(queue, QueueCommand);
             ocrTimer.Tick += delegate
             {
@@ -175,6 +180,7 @@ namespace ClipboardShelf
             if (paused || closing || Native.GetClipboardSequenceNumber() == lastSequence) return;
             remainingAttempts = 8;
             retry.Stop();
+            retry.Interval = 45;
             ReadCurrent();
         }
 
@@ -186,13 +192,24 @@ namespace ClipboardShelf
             uint sequence;
             if (!ClipboardReader.TryReadItem(window.Handle, lastSequence, out sequence, out item))
             {
+                // Another process may keep the clipboard locked past the quick retry window.
+                // While the history is open, pick up that same revision once it becomes readable.
+                if (remainingAttempts == 0 && history.Visible) { remainingAttempts = 1; retry.Interval = 500; }
                 if (remainingAttempts > 0) retry.Start();
                 return;
             }
             lastSequence = sequence;
             if (item == null) return;
-            try { queue.Record(item.Save(store), sequence); history.RefreshHistory(); }
+            try { queue.Record(item.Save(store), sequence); history.RefreshAfterCopy(); }
             catch (Exception) { WarnStorage(); }
+        }
+
+        private bool SyncClipboard()
+        {
+            if (closing) return false;
+            if (paused) return true;
+            ClipboardChanged();
+            return Native.GetClipboardSequenceNumber() == lastSequence;
         }
 
         private void OpenHistory()
@@ -200,14 +217,25 @@ namespace ClipboardShelf
             if (settings != null) { settings.Activate(); return; }
             if (!history.Enabled) { history.ShowHistory(); return; }
             autoPaste.Capture(autoPasteEnabled);
+            ClipboardChanged(); // WM_HOTKEY can arrive before the clipboard update notification.
             history.ShowHistory();
+        }
+
+        private byte[] RestoreClip(Clip clip)
+        {
+            byte[] nonce = MediaClipboard.Write(store, clip);
+            // The own-format marker keeps this write out of capture and the ordered paste queue.
+            // Once Windows accepted the payload, a metadata failure must not resend it.
+            try { store.MarkCopied(clip.Id); }
+            catch (Exception) { WarnStorage(); }
+            return nonce;
         }
 
         private void CopyOriginal(Clip clip)
         {
             autoPaste.BeginCopy(); // Claim the selection before OLE can pump the queued panel dismissal.
             byte[] nonce;
-            try { nonce = MediaClipboard.Write(store,clip); }
+            try { nonce = RestoreClip(clip); }
             catch { autoPaste.Cancel(); throw; }
             // Existing focus verification is for editable text, not Explorer or image-editor canvases.
             bool direct = autoPasteEnabled && clip.Kind < 3;
@@ -262,15 +290,15 @@ namespace ClipboardShelf
                 Notify("已开始收集。依次复制所需内容，再从面板或托盘结束收集。");
                 return;
             }
+            if (!SyncClipboard())
+            {
+                const string pending = "正在读取最新复制，请稍后再取用。";
+                history.ShowPasteHint(pending);
+                Notify(pending);
+                return;
+            }
             if (queue.Collecting)
             {
-                if (Native.GetClipboardSequenceNumber() != lastSequence)
-                {
-                    remainingAttempts = 8;
-                    ReadCurrent();
-                    if (Native.GetClipboardSequenceNumber() != lastSequence)
-                    { Notify("正在读取最后一次复制，请稍后再结束收集。"); return; }
-                }
                 if (queue.Total == 0) { queue.Cancel(); Notify("收集已结束，没有新的记录。"); return; }
                 queue.Finish();
             }
@@ -285,7 +313,7 @@ namespace ClipboardShelf
                 {
                     var clip = store.Find(id);
                     if (clip == null) throw new InvalidOperationException("这条记录已被清理，可重试、跳过或取消。");
-                    MediaClipboard.Write(store, clip);
+                    RestoreClip(clip);
                 });
                 if (!wrote) return;
             }
