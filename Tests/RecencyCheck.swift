@@ -174,9 +174,12 @@ import SQLite3
         func visibleButton(_ title: String) -> NSButton? {
             children(root).compactMap { $0 as? NSButton }.first { $0.title == title && !$0.isHiddenOrHasHiddenAncestor }
         }
-        func isClickable(_ button: NSButton) -> Bool {
-            let center = button.convert(NSPoint(x: button.bounds.midX, y: button.bounds.midY), to: root.superview)
-            let hit = root.hitTest(center)
+        func hitView(_ button: NSButton, offset: CGFloat = 0) -> NSView? {
+            let point = NSPoint(x: button.bounds.midX + offset, y: button.bounds.midY)
+            return root.hitTest(button.convert(point, to: root.superview))
+        }
+        func isClickable(_ button: NSButton, offset: CGFloat = 0) -> Bool {
+            let hit = hitView(button, offset: offset)
             return hit === button || hit?.isDescendant(of: button) == true
         }
         let scope = children(root).compactMap { $0 as? NSSegmentedControl }.first!
@@ -195,15 +198,38 @@ import SQLite3
         try check("initial filtered page", filtersIntact() && table.numberOfRows == 80 && atTop())
         try check("initial top has no navigation clutter", visibleButton("收起") == nil && visibleButton("回到顶部") == nil)
         table.scrollRowToVisible(65)
-        root.layoutSubtreeIfNeeded()
-        let top = visibleButton("回到顶部")!
+        // The clip view posts its scroll and the stack reattaches the button on separate
+        // layout passes on some AppKit versions, particularly on hosted displays.
+        let deadline = Date().addingTimeInterval(2)
+        repeat {
+            root.layoutSubtreeIfNeeded()
+            if let button = visibleButton("回到顶部"), button.bounds.width > 0,
+               NSLocationInRange(65, table.rows(in: table.visibleRect)) { break }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        } while Date() < deadline
+        guard let top = visibleButton("回到顶部") else {
+            fatalError("Return-to-top did not appear. Table visible rect: \(table.visibleRect), window: \(window.frame)")
+        }
         let listFrame = table.enclosingScrollView!.convert(table.enclosingScrollView!.bounds, to: root)
         let arrowFrame = top.convert(top.bounds, to: root)
-        try check("arrow is legible, accessible and clickable outside the list at minimum width",
-                  top.accessibilityLabel() == "回到顶部" && top.toolTip != nil && top.image != nil &&
-                  top.imagePosition == .imageOnly && (28...32).contains(arrowFrame.width) && arrowFrame.height >= 18 &&
-                  root.bounds.contains(arrowFrame) && !arrowFrame.intersects(listFrame) &&
-                  arrowFrame.midX > root.bounds.midX && isClickable(top))
+        // A 30pt alignment rect gives the legacy rounded button a 42pt frame, including
+        // 6pt bezel insets on either side. On macOS 26 its frame and layout width match.
+        let alignment = top.alignmentRect(forFrame: top.frame)
+        let details = "alignment=\(alignment) frame=\(arrowFrame) insets=\(top.alignmentRectInsets) " +
+            "list=\(listFrame) root=\(root.bounds) table=\(table.visibleRect) " +
+            "AX=\(String(describing: top.accessibilityLabel())) tooltip=\(String(describing: top.toolTip))"
+        try check("scroll did not reach the requested row. " + details, NSLocationInRange(65, table.rows(in: table.visibleRect)))
+        try check("arrow needs its icon, accessible name and tooltip. " + details,
+                  top.accessibilityLabel() == "回到顶部" && top.toolTip == "回到顶部并选中第一条记录" &&
+                  top.image != nil && top.imagePosition == .imageOnly)
+        try check("arrow layout or hit area is undersized. " + details,
+                  (28...32).contains(alignment.width) && arrowFrame.width >= 28 && arrowFrame.height >= 18)
+        try check("arrow must sit in the lower right outside the list. " + details,
+                  root.bounds.contains(arrowFrame) && arrowFrame.maxY <= listFrame.minY && arrowFrame.midX > root.bounds.midX)
+        for offset: CGFloat in [-13.5, 0, 13.5] {
+            try check("arrow obstructed at x offset \(offset), hit=\(String(describing: hitView(top, offset: offset))). " + details,
+                      isClickable(top, offset: offset))
+        }
         click(top)
         try check("top on an unexpanded page selects first and keeps search and facets",
                   atTop() && table.numberOfRows == 80 && filtersIntact() && top.isHidden)
@@ -211,8 +237,11 @@ import SQLite3
         try check("first added item selected and visible",
                   table.numberOfRows == 160 && table.selectedRow == 80 &&
                   NSLocationInRange(80, table.rows(in: table.visibleRect)) && visibleButton("收起") != nil)
-        try check("paging controls and existing actions remain individually clickable at minimum width",
-                  ["显示更多", "收起", "预览", "复制所选", "回到顶部"].allSatisfy { visibleButton($0).map(isClickable) == true })
+        for title in ["显示更多", "收起", "预览", "复制所选", "回到顶部"] {
+            let control = visibleButton(title)
+            try check("\(title) is hidden or obstructed at minimum width, frame=\(String(describing: control?.frame)). " + details,
+                      control.map { isClickable($0) } == true)
+        }
         click(top)
         try check("top preserves expanded rows and keyboard selection", table.numberOfRows == 160 &&
                   atTop() && filtersIntact() && window.firstResponder === table && visibleButton("收起") != nil)
