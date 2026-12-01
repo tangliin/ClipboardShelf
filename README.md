@@ -4,7 +4,7 @@
 
 [下载最新版](https://github.com/tangliin/ClipboardShelf/releases/latest) · [版本说明](https://github.com/tangliin/ClipboardShelf/releases) · [反馈与建议](https://github.com/tangliin/ClipboardShelf/issues)
 
-![拾贴 1.5.1 的 macOS 历史列表，图片记录直接显示缩略图](preview.png)
+![拾贴的 macOS 历史列表，图片、文字和收藏一起按最近复制时间排列](preview.png)
 
 ## Windows 版
 
@@ -22,7 +22,7 @@ Windows 10 / 11 用户可在同一个发布页下载 **Windows-Setup.exe**，或
 
 ## 1.6.1 的修复
 
-「全部记录」按最近复制时间排列，新复制的文字、链接、图片或文件都在第一行。再次复制同一项会把原记录移到最上面，同时保留收藏和名称。日期、类型和搜索条件会先筛选记录，再按最近复制时间排列。
+「全部记录」按最近复制时间排列，新复制的文字、链接、图片或文件都在第一行。收藏也留在「全部记录」中，仍可按内容或收藏名搜索；点星标或改名会保留原来的排序位置。再次复制同一项时，原记录会移回顶部，收藏和名称都会保留。日期、类型和搜索条件会先筛选记录，再按最近复制时间排列。
 
 ## 1.6 的新功能
 

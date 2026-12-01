@@ -15,6 +15,7 @@ check Store12Check Sources/ClipContent.swift Sources/SearchTerms.swift Sources/H
 panel_sources=(Sources/{SettingsLayout,PasteQueue,ClipContent,SearchTerms,ClipPreview,HistoryStore,ClipboardCapture,HistoryResultView,HistoryThumbnails,HistoryPanel,HistoryShortcut}.swift)
 check WorkflowCheck "${panel_sources[@]}"
 check Settings16Check "${panel_sources[@]}"
+check RecencyCheck "${panel_sources[@]}"
 check ThumbnailCheck Sources/ClipContent.swift Sources/SearchTerms.swift Sources/HistoryStore.swift Sources/HistoryResultView.swift Sources/HistoryThumbnails.swift
 check MediaCheck Sources/ClipContent.swift Sources/SearchTerms.swift Sources/ClipboardCapture.swift Sources/HistoryStore.swift
 check ShortcutCheck Sources/HistoryShortcut.swift
