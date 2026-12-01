@@ -19,7 +19,15 @@ namespace ClipboardShelf
         private readonly DateTimePicker start = new DateTimePicker();
         private readonly DateTimePicker end = new DateTimePicker();
         private readonly FlowLayoutPanel range = MakeRow();
-        private readonly ListView list = new ResultList();
+        private readonly ResultList list = new ResultList();
+        private const int PageSize = 80;
+        private int pageLimit = PageSize;
+        private bool expanded;
+        private bool hasMore;
+        private readonly Button more = MakeButton("显示更多");
+        private readonly Button collapse = MakeButton("收起");
+        private readonly Button backToTop = new Button();
+        private readonly ToolTip tips = new ToolTip();
         private readonly Label status = new Label();
         private readonly Button star = MakeButton("收藏");
         private readonly Button rename = MakeButton("命名");
@@ -160,6 +168,7 @@ namespace ClipboardShelf
             list.RetrieveVirtualItem += RetrieveRow;
             list.SelectedIndexChanged += delegate { UpdateButtons(); ShowResultCount(); };
             list.SizeChanged += delegate { ResizeColumns(); };
+            list.ViewportChanged += UpdateBackToTop;
             list.MouseDoubleClick += delegate(object sender, MouseEventArgs e)
             {
                 if (e.Button != MouseButtons.Left) return;
@@ -180,7 +189,14 @@ namespace ClipboardShelf
             }
             var actions = MakeRow();
             actions.TabIndex = 2;
-            actions.Controls.AddRange(new Control[] { use, preview, star, rename, remove });
+            more.Visible = collapse.Visible = false;
+            more.AccessibleName = "显示更多";
+            more.AccessibleDescription = "显示接下来的 80 条匹配记录";
+            collapse.AccessibleName = "收起";
+            collapse.AccessibleDescription = "收起展开的记录并回到第一条";
+            more.Click += delegate { ShowMore(); };
+            collapse.Click += delegate { LoadRows(false); list.Focus(); };
+            actions.Controls.AddRange(new Control[] { use, preview, star, rename, remove, more, collapse });
             star.Click += delegate { ToggleFavorite(); };
             rename.Click += delegate { RenameFavorite(); };
             preview.Click += delegate { PreviewSelection(); };
@@ -202,7 +218,24 @@ namespace ClipboardShelf
             status.AutoSize = true;
             status.AccessibleName = "操作状态";
             status.Margin = new Padding(3, 4, 3, 2);
-            body.Controls.Add(status, 0, 7);
+            var footer = new TableLayoutPanel { Dock = DockStyle.Fill, AutoSize = true,
+                Margin = Padding.Empty, ColumnCount = 2, RowCount = 1, TabIndex = 6 };
+            backToTop.Text = "↑";
+            backToTop.AccessibleName = "回到顶部";
+            backToTop.AccessibleDescription = "回到结果顶部并选中第一条";
+            backToTop.FlatStyle = FlatStyle.System;
+            backToTop.Size = new Size(30, Math.Max(Font.Height + 8, 24));
+            backToTop.Margin = Padding.Empty;
+            backToTop.Anchor = AnchorStyles.Right;
+            backToTop.Visible = false;
+            backToTop.Click += delegate { SelectAndReveal(0); };
+            tips.SetToolTip(backToTop, "回到顶部");
+            footer.MinimumSize = new Size(0, backToTop.Height);
+            footer.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            footer.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, backToTop.Width + 4));
+            footer.Controls.Add(status, 0, 0);
+            footer.Controls.Add(backToTop, 1, 0);
+            body.Controls.Add(footer, 0, 7);
 
             search.TextChanged += delegate { if (Visible) LoadRows(false); };
             scope.SelectedIndexChanged += delegate { LoadRows(false); };
@@ -393,8 +426,41 @@ namespace ClipboardShelf
             }
         }
 
+        private void SelectAndReveal(int index)
+        {
+            if (index < 0 || index >= rows.Count) return;
+            list.SelectedIndices.Clear();
+            list.SelectedIndices.Add(index);
+            list.Items[index].Focused = true;
+            list.EnsureVisible(index);
+            list.Focus();
+            UpdateBackToTop();
+        }
+
+        private void ShowMore()
+        {
+            if (!hasMore) return;
+            int firstNew = rows.Count;
+            pageLimit += PageSize;
+            expanded = true;
+            LoadRows(true);
+            SelectAndReveal(firstNew);
+        }
+
+        private void UpdateBackToTop()
+        {
+            if (Disposing || IsDisposed || list.IsDisposed) return;
+            var first = list.IsHandleCreated && list.VirtualListSize > 0 ? list.TopItem : null;
+            backToTop.Visible = first != null && first.Index > 0;
+        }
+
         private void LoadRows(bool preserve, bool newCopy = false)
         {
+            if (!preserve)
+            {
+                pageLimit = PageSize;
+                expanded = false;
+            }
             Clip selected = preserve ? Selected : null;
             int oldRow = selected == null ? 0 : list.SelectedIndices[0];
             var top = preserve && rows.Count > 0 && list.IsHandleCreated ? list.TopItem : null;
@@ -405,7 +471,14 @@ namespace ClipboardShelf
             GetDateRange(out from, out until);
             try
             {
-                List<Clip> next = store.Search(search.Text, from, until, scope.SelectedIndex == 1, kind.SelectedIndex);
+                // Read one extra match to distinguish a full last page from a page with more results.
+                // Keep the reader's last selected row if a new copy pushes it just beyond the boundary.
+                bool atBoundary = newCopy && selected != null && oldRow == pageLimit - 1;
+                List<Clip> next = store.Search(search.Text, from, until, scope.SelectedIndex == 1,
+                    kind.SelectedIndex, pageLimit + (atBoundary ? 2 : 1));
+                if (atBoundary && next.Count > pageLimit && next[pageLimit].Id == selected.Id) pageLimit++;
+                hasMore = next.Count > pageLimit;
+                if (hasMore) next.RemoveRange(pageLimit, next.Count - pageLimit);
                 list.BeginUpdate();
                 try
                 {
@@ -436,6 +509,9 @@ namespace ClipboardShelf
                 finally { list.EndUpdate(); }
                 ResizeColumns();
                 ScheduleThumbnails();
+                more.Visible = hasMore;
+                collapse.Visible = expanded;
+                UpdateBackToTop();
                 UpdateButtons();
                 ShowResultCount();
             }
@@ -444,6 +520,9 @@ namespace ClipboardShelf
                 list.SelectedIndices.Clear();
                 rows.Clear();
                 list.VirtualListSize = 0;
+                hasMore = more.Visible = false;
+                collapse.Visible = expanded;
+                UpdateBackToTop();
                 UpdateButtons();
                 SetStatus("读取历史失败：" + ex.Message, true);
             }
@@ -745,6 +824,18 @@ namespace ClipboardShelf
         private sealed class ResultList : ListView
         {
             internal ResultList() { DoubleBuffered = true; }
+            internal event Action ViewportChanged;
+
+            protected override void WndProc(ref Message m)
+            {
+                base.WndProc(ref m);
+                // Native scrollbar, wheel, keyboard and programmatic scrolling can each change TopItem.
+                const int WM_SIZE = 0x0005, WM_KEYDOWN = 0x0100, WM_VSCROLL = 0x0115, WM_MOUSEWHEEL = 0x020A;
+                const int LVM_ENSUREVISIBLE = 0x1013, LVM_SCROLL = 0x1014;
+                if (ViewportChanged != null && (m.Msg == WM_VSCROLL || m.Msg == WM_MOUSEWHEEL ||
+                    m.Msg == WM_KEYDOWN || m.Msg == WM_SIZE || m.Msg == LVM_SCROLL || m.Msg == LVM_ENSUREVISIBLE))
+                    ViewportChanged();
+            }
         }
 
         private void UpdateButtons()
@@ -763,7 +854,7 @@ namespace ClipboardShelf
             string action = AutoPasteSelection ? "回车粘贴" : "回车复制";
             if (AutoPasteEnabled && !AutoPasteSelection) action += "，到支持该格式的位置按 Ctrl+V";
             SetStatus(rows.Count == 0 ? "没有匹配的记录。" :
-                rows.Count + " 条记录　·　" + action + "　·　Ctrl+1–9 取用　·　Tab 进入列表，空格预览", false);
+                (hasMore ? "已显示 " : "") + rows.Count + " 条记录　·　" + action + "　·　Ctrl+1–9 取用　·　Tab 进入列表，空格预览", false);
         }
 
         private void SetStatus(string text, bool error)
@@ -1112,6 +1203,7 @@ namespace ClipboardShelf
             {
                 thumbnailTimer.Stop();
                 thumbnailTimer.Dispose();
+                tips.Dispose();
                 if (pasteQueue != null) pasteQueue.Changed -= RefreshQueue;
                 thumbnails.Dispose();
             }

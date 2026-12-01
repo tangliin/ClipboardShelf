@@ -473,8 +473,9 @@ namespace ClipboardShelf
             return true;
         }
 
-        public List<Clip> Search(string query, DateTime? fromLocal, DateTime? untilLocal, bool favoritesOnly, int kind)
+        public List<Clip> Search(string query, DateTime? fromLocal, DateTime? untilLocal, bool favoritesOnly, int kind, int limit = Int32.MaxValue)
         {
+            if (limit < 1) throw new ArgumentOutOfRangeException("limit");
             DateTime from = fromLocal.HasValue ? fromLocal.Value.ToUniversalTime() : DateTime.MinValue;
             DateTime until = untilLocal.HasValue ? untilLocal.Value.ToUniversalTime() : DateTime.MaxValue;
             DateTime cutoff = Cutoff();
@@ -487,6 +488,7 @@ namespace ClipboardShelf
                 if (kind != 0 && clip.Kind != kind) continue;
                 if (!search.Matches(clip.Text, clip.Name, clip.OcrText)) continue;
                 results.Add(clip);
+                if (results.Count == limit) break;
             }
             return results;
         }
