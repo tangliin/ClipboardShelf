@@ -163,12 +163,31 @@ struct WorkflowCheck {
             send(kind)
             settle()
             precondition(table.numberOfRows == 1)
-            let cell = table.view(atColumn: 0, row: 0, makeIfNecessary: true) as! HistoryResultView
+            // A virtual display may not schedule a paint for the window. Lay out the
+            // real table, retain no cell across run-loop turns, and drive its drawing hook.
+            table.scrollRowToVisible(0)
+            root.layoutSubtreeIfNeeded()
+            func currentCell() -> HistoryResultView? {
+                table.rowView(atRow: 0, makeIfNecessary: true)?.layoutSubtreeIfNeeded()
+                return table.view(atColumn: 0, row: 0, makeIfNecessary: true) as? HistoryResultView
+            }
             if isImage {
-                let deadline = Date().addingTimeInterval(2)
-                while cell.imageTile.picture == nil && Date() < deadline { settle(0.02) }
-                precondition(!cell.imageTile.isHidden && cell.imageTile.picture != nil)
-            } else { precondition(cell.imageTile.isHidden && cell.imageTile.picture == nil) }
+                let deadline = Date().addingTimeInterval(6)
+                var visiblePicture = false
+                repeat {
+                    if let cell = currentCell(), cell.window === window, !cell.visibleRect.isEmpty {
+                        cell.viewWillDraw()
+                        visiblePicture = !cell.imageTile.isHidden && cell.imageTile.picture != nil
+                    }
+                    if !visiblePicture { settle(0.02) }
+                } while !visiblePicture && Date() < deadline
+                let cell = currentCell()
+                precondition(visiblePicture,
+                             "Filtered image row did not show its thumbnail. window=\(window.isVisible), attached=\(cell?.window === window), cell=\(String(describing: cell?.visibleRect)), table=\(table.visibleRect), hidden=\(String(describing: cell?.imageTile.isHidden))")
+            } else {
+                guard let cell = currentCell() else { preconditionFailure("File row did not materialize") }
+                precondition(cell.imageTile.isHidden && cell.imageTile.picture == nil)
+            }
             precondition(views.compactMap { $0 as? NSButton }.contains { $0.title == "复制所选" && $0.isEnabled })
             window.makeFirstResponder(table)
             if let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 1,

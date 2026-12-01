@@ -3,6 +3,11 @@ import AppKit
 @main struct Settings16Check {
     static func views(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(views) }
     static func spin(_ seconds: Double = 0.15) { RunLoop.main.run(until: Date().addingTimeInterval(seconds)) }
+    static func wait(_ message: String, until condition: () -> Bool) {
+        let end = Date().addingTimeInterval(6)
+        while !condition() && Date() < end { spin(0.02) }
+        precondition(condition(), message)
+    }
     static func send(_ button: NSButton) { precondition(NSApp.sendAction(button.action!, to: button.target, from: button)) }
     static func main() throws {
         let app = NSApplication.shared
@@ -64,8 +69,10 @@ import AppKit
         queue.cancel(); panel.refreshQueue()
         precondition((parent as! HistoryWindow).copyNext == nil)
         let settings = controls.compactMap { $0 as? NSButton }.first { $0.identifier?.rawValue == "settings" }!
-        send(settings); spin(0.3)
+        send(settings)
+        wait("Settings sheet did not open") { parent.attachedSheet != nil }
         let sheet = parent.attachedSheet!
+        sheet.contentView!.layoutSubtreeIfNeeded()
         let prefs = views(sheet.contentView!)
         let names = prefs.compactMap { ($0 as? NSTextField)?.stringValue }
         for label in ["历史与存储", "历史内容总量", "其中图片", "快捷键与粘贴", "图片文字识别"] {
@@ -75,14 +82,15 @@ import AppKit
         precondition(limit.titleOfSelectedItem == "不限" && limit.isEnabled)
         limit.selectItem(withTitle: "500 MiB")
         precondition(NSApp.sendAction(limit.action!, to: limit.target, from: limit))
-        let deadline = Date().addingTimeInterval(4)
-        while !limit.isEnabled && Date() < deadline { spin(0.04) }
+        wait("Quota application did not finish") { limit.isEnabled }
         let usage = try store.storageUsage()
         precondition(usage.limitBytes == 500 << 20 && usage.imageBytes == png.count)
         if let path = CommandLine.arguments.dropFirst().first {
             // Reopen so the published screenshot shows the normal saved state without a transient notice.
             send(prefs.compactMap { $0 as? NSButton }.first { $0.title == "完成" }!)
-            spin(0.25); send(settings); spin(0.35)
+            wait("Settings sheet did not close for screenshot") { parent.attachedSheet == nil }
+            send(settings)
+            wait("Settings sheet did not reopen for screenshot") { parent.attachedSheet != nil }
             let currentSheet = parent.attachedSheet!
             let done = views(currentSheet.contentView!).compactMap { $0 as? NSButton }.first { $0.title == "完成" }!
             currentSheet.makeFirstResponder(done)
@@ -100,30 +108,38 @@ import AppKit
                                set: { _ in appliedAfterWarning = true })
         limit.selectItem(withTitle: "100 MiB")
         precondition(NSApp.sendAction(limit.action!, to: limit.target, from: limit))
-        spin(0.15)
-        precondition(sheet.attachedSheet != nil && !appliedAfterWarning)
+        wait("Capacity confirmation did not open") { sheet.attachedSheet != nil }
+        precondition(!appliedAfterWarning)
         sheet.endSheet(sheet.attachedSheet!, returnCode: .alertFirstButtonReturn)
-        spin(0.2)
-        precondition(!appliedAfterWarning && limit.titleOfSelectedItem == "500 MiB")
+        wait("Cancelled quota did not restore the saved limit") {
+            sheet.attachedSheet == nil && limit.titleOfSelectedItem == "500 MiB"
+        }
+        precondition(!appliedAfterWarning)
         panel.configureStorage(read: store.storageUsage, set: store.setStorageLimit)
-        send(prefs.compactMap { $0 as? NSButton }.first { $0.title == "完成" }!); spin(0.25)
-        send(controls.compactMap { $0 as? NSButton }.first { $0.title == "预览" }!); spin(0.2)
+        send(prefs.compactMap { $0 as? NSButton }.first { $0.title == "完成" }!)
+        wait("Settings sheet did not close") { parent.attachedSheet == nil }
+        send(controls.compactMap { $0 as? NSButton }.first { $0.title == "预览" }!)
+        wait("Image preview did not open") { parent.attachedSheet != nil }
         let preview = parent.attachedSheet!
+        preview.contentView!.layoutSubtreeIfNeeded()
         let details = views(preview.contentView!)
         let copy = details.compactMap { $0 as? NSButton }.first { $0.identifier?.rawValue == "copyRecognizedText" }!
-        precondition(!copy.isEnabled)
+        precondition(copy.title == "复制图中文字" && !copy.isEnabled)
         let recognized = "读书会活动\nBook Club 2026"
         try store.saveRecognizedText(recognized, id: imageID)
-        panel.refresh(); spin()
-        precondition(copy.isEnabled)
+        panel.refresh()
+        wait("OCR result did not enable the copy action") { copy.isEnabled }
         precondition(details.compactMap { $0 as? NSTextView }.contains { $0.string == recognized })
         send(copy); capture.captureChange(); precondition(board.string(forType: .string) == recognized)
-        send(details.compactMap { $0 as? NSButton }.first { $0.title == "关闭" }!); spin(0.3)
+        send(details.compactMap { $0 as? NSButton }.first { $0.title == "关闭" }!)
+        wait("Image preview did not close") { parent.attachedSheet == nil }
         let query = controls.compactMap { $0 as? NSSearchField }.first!
         query.stringValue = "2026 读书会"
         panel.controlTextDidChange(Notification(name: NSControl.textDidChangeNotification, object: query))
         let table = controls.compactMap { $0 as? NSTableView }.first!
         precondition(table.numberOfRows == 1)
+        table.scrollRowToVisible(0)
+        root.layoutSubtreeIfNeeded()
         let row = table.view(atColumn: 0, row: 0, makeIfNecessary: true)!
         precondition(views(row).compactMap { $0 as? NSTextField }.contains { $0.stringValue.contains("2026") })
         send(controls.compactMap { $0 as? NSButton }.first { $0.title == "复制所选" }!)
