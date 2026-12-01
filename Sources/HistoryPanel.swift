@@ -117,6 +117,8 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
     private var rowTerms = SearchTerms("")
     private let daysField = NSTextField()
     private let more = NSButton(title: "显示更多", target: nil, action: nil)
+    private let collapse = NSButton(title: "收起", target: nil, action: nil)
+    private let backToTop = NSButton(title: "回到顶部", target: nil, action: nil)
     private let remove = NSButton(title: "删除所选", target: nil, action: nil)
     private let copyButton = NSButton(title: "复制所选", target: nil, action: nil)
     private let autoPaste = NSButton(checkboxWithTitle: "取用后粘贴到原输入框", target: nil, action: nil)
@@ -146,6 +148,7 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
     private let pageSize = 80
     private var clips: [Clip] = []
     private var canLoadMore = false
+    private var explicitlyExpanded = false
     private var didPosition = false
 
     init(search: @escaping (String, HistoryFilter, Int, Int) throws -> [Clip],
@@ -278,7 +281,7 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
         syncAutoPasteSetting()
         query.stringValue = ""
         daysField.stringValue = String(getDays())
-        load(limit: pageSize, preservingID: nil)
+        showFirstPage()
         if let hint = nextPasteHint { note(hint); nextPasteHint = nil }
         else if !current { note("正在等待新复制的内容。") }
         NSApp.activate(ignoringOtherApps: true)
@@ -384,9 +387,25 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
         table.addTableColumn(content)
         table.setAccessibilityLabel("剪贴板历史记录")
         scroll.documentView = table
+        scroll.contentView.postsBoundsChangedNotifications = true
+        NotificationCenter.default.addObserver(self, selector: #selector(updateTopButton(_:)),
+                                               name: NSView.boundsDidChangeNotification, object: scroll.contentView)
 
         more.target = self
         more.action = #selector(loadMore)
+        collapse.target = self
+        collapse.action = #selector(collapsePages)
+        collapse.toolTip = "收起已展开的记录，回到前 80 条"
+        backToTop.target = self
+        backToTop.action = #selector(returnToTop)
+        backToTop.image = NSImage(systemSymbolName: "arrow.up", accessibilityDescription: nil)
+        backToTop.imagePosition = .imageOnly
+        backToTop.controlSize = .small
+        backToTop.bezelStyle = .rounded
+        backToTop.widthAnchor.constraint(equalToConstant: 30).isActive = true
+        backToTop.setAccessibilityLabel("回到顶部")
+        backToTop.toolTip = "回到顶部并选中第一条记录"
+        backToTop.isHidden = true
         remove.target = self
         remove.action = #selector(removeSelected)
         copyButton.target = self
@@ -411,7 +430,7 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
         previewButton.bezelStyle = .rounded
         copyButton.bezelStyle = .rounded
         copyButton.contentTintColor = ShelfPalette.jade
-        let items = NSStackView(views: [favoriteButton, rename, remove, more, NSView(), previewButton, copyButton])
+        let items = NSStackView(views: [favoriteButton, rename, remove, more, collapse, NSView(), previewButton, copyButton])
         items.spacing = 8
         let preferences = NSButton(image: NSImage(systemSymbolName: "gearshape", accessibilityDescription: nil)!,
                                    target: self, action: #selector(showSettings))
@@ -433,7 +452,10 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
 
         let root = ShelfPaperView()
         window.contentView = root
-        let rows: [NSView] = [searchRow, buildFilters(), customDates, scroll, items, status]
+        let statusRow = NSStackView(views: [status, NSView(), backToTop])
+        // Reserve the button's height even while hidden so scrolling never resizes the list.
+        statusRow.heightAnchor.constraint(greaterThanOrEqualToConstant: max(22, backToTop.fittingSize.height)).isActive = true
+        let rows: [NSView] = [searchRow, buildFilters(), customDates, scroll, items, statusRow]
         let stack = NSStackView(views: rows)
         stack.orientation = .vertical
         stack.alignment = .leading
@@ -690,7 +712,7 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
 
     @objc private func filtersChanged() {
         customDates.isHidden = period != .custom
-        load(limit: pageSize, preservingID: nil)
+        showFirstPage()
     }
 
     @objc private func customDateChanged(_ sender: NSDatePicker) {
@@ -838,6 +860,8 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
             note("读取历史失败：" + error.localizedDescription, error: true)
         }
         more.isHidden = !canLoadMore
+        collapse.isHidden = !explicitlyExpanded
+        updateTopButton()
         updateSelectionButtons()
     }
 
@@ -846,9 +870,33 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
         let firstNewRow = clips.count
         load(limit: firstNewRow + pageSize, preservingID: selected?.id)
         if clips.indices.contains(firstNewRow) {
+            explicitlyExpanded = true
+            collapse.isHidden = false
             table.selectRowIndexes(IndexSet(integer: firstNewRow), byExtendingSelection: false)
             table.scrollRowToVisible(firstNewRow)
+            window.makeFirstResponder(table)
         }
+    }
+
+    private func showFirstPage() {
+        explicitlyExpanded = false
+        load(limit: pageSize, preservingID: nil)
+    }
+
+    @objc private func collapsePages() {
+        showFirstPage()
+        window.makeFirstResponder(table)
+    }
+
+    @objc private func returnToTop() {
+        guard !clips.isEmpty else { return }
+        table.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+        table.scrollRowToVisible(0)
+        window.makeFirstResponder(table)
+    }
+
+    @objc private func updateTopButton(_ notification: Notification? = nil) {
+        backToTop.isHidden = clips.isEmpty || table.visibleRect.minY <= 0.5
     }
 
     private func checkLatestCopy() -> Bool {
@@ -983,7 +1031,7 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
 
     func controlTextDidChange(_ notification: Notification) {
         guard (notification.object as? NSSearchField) === query else { return }
-        load(limit: pageSize, preservingID: nil)
+        showFirstPage()
     }
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy command: Selector) -> Bool {

@@ -139,6 +139,8 @@ import SQLite3
         let anchorRow = table.rows(in:table.visibleRect).location
         try check("recopying the viewport anchor itself keeps neighboring text at reading depth",
                   try anchorRow > 20 && sorted()[anchorRow + 1].id == nextVisibleID && sorted()[table.selectedRow].id == expected)
+        try check("retaining a displaced selection never counts as a user-requested expansion",
+                  !children(root).compactMap { $0 as? NSButton }.contains { $0.title == "收起" && !$0.isHiddenOrHasHiddenAncestor })
         query.stringValue = "旧收藏"
         panel!.controlTextDidChange(.init(name:NSControl.textDidChangeNotification,object:query))
         put("不匹配"); precondition(capture.captureChange())
@@ -146,6 +148,115 @@ import SQLite3
         precondition(window.handleResultShortcut(digit,foreground:true,responder:query))
         try check("Cmd+1 honors matching results", chosen == old)
         try check("no errors on valid synthetic content", issues.isEmpty && ownedWrites == 6)
+        try verifyPaging(panel: panel!, window: window, table: table, query: query, store: store)
         print("Passed chronological history, favorites, deterministic duplicate ordering, native types, pending/paused/private reads, successful take, immediate open, shortcuts and stable browsing.")
+    }
+
+    static func verifyPaging(panel: HistoryPanel, window: HistoryWindow, table: NSTableView,
+                             query: NSSearchField, store: HistoryStore) throws {
+        for index in 0..<173 {
+            let id = try store.record("分页样本 \(index)", at: Date())
+            if index < 168 { try store.setFavorite(id: id, favorite: true, name: "") }
+        }
+        let root = window.contentView!
+        let initialSize = window.frame.size
+        window.setContentSize(NSSize(width: 540, height: 385))
+        defer { window.setFrame(NSRect(origin: window.frame.origin, size: initialSize), display: true) }
+        func setQuery(_ text: String) {
+            query.stringValue = text
+            panel.controlTextDidChange(.init(name: NSControl.textDidChangeNotification, object: query))
+        }
+        func click(_ control: NSControl) {
+            precondition(!control.isHidden && control.isEnabled)
+            precondition(NSApp.sendAction(control.action!, to: control.target, from: control))
+            root.layoutSubtreeIfNeeded()
+        }
+        func visibleButton(_ title: String) -> NSButton? {
+            children(root).compactMap { $0 as? NSButton }.first { $0.title == title && !$0.isHiddenOrHasHiddenAncestor }
+        }
+        func hitView(_ button: NSButton, offset: CGFloat = 0) -> NSView? {
+            let point = NSPoint(x: button.bounds.midX + offset, y: button.bounds.midY)
+            return root.hitTest(button.convert(point, to: root.superview))
+        }
+        func isClickable(_ button: NSButton, offset: CGFloat = 0) -> Bool {
+            let hit = hitView(button, offset: offset)
+            return hit === button || hit?.isDescendant(of: button) == true
+        }
+        let scope = children(root).compactMap { $0 as? NSSegmentedControl }.first!
+        let menus = children(root).compactMap { $0 as? NSPopUpButton }
+        let kind = menus.first { $0.itemTitles.contains("图片") }!
+        let period = menus.first { $0.itemTitles.contains("今天") }!
+        setQuery("分页样本")
+        scope.selectedSegment = 1; click(scope)
+        kind.selectItem(withTitle: "文本"); click(kind)
+        period.selectItem(withTitle: "今天"); click(period)
+        func filtersIntact() -> Bool {
+            query.stringValue == "分页样本" && scope.selectedSegment == 1 &&
+            kind.titleOfSelectedItem == "文本" && period.titleOfSelectedItem == "今天"
+        }
+        func atTop() -> Bool { table.visibleRect.minY <= 0.5 && table.selectedRow == 0 }
+        try check("initial filtered page", filtersIntact() && table.numberOfRows == 80 && atTop())
+        try check("initial top has no navigation clutter", visibleButton("收起") == nil && visibleButton("回到顶部") == nil)
+        table.scrollRowToVisible(65)
+        // The clip view posts its scroll and the stack reattaches the button on separate
+        // layout passes on some AppKit versions, particularly on hosted displays.
+        let deadline = Date().addingTimeInterval(2)
+        repeat {
+            root.layoutSubtreeIfNeeded()
+            if let button = visibleButton("回到顶部"), button.bounds.width > 0,
+               NSLocationInRange(65, table.rows(in: table.visibleRect)) { break }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        } while Date() < deadline
+        guard let top = visibleButton("回到顶部") else {
+            fatalError("Return-to-top did not appear. Table visible rect: \(table.visibleRect), window: \(window.frame)")
+        }
+        let listFrame = table.enclosingScrollView!.convert(table.enclosingScrollView!.bounds, to: root)
+        let arrowFrame = top.convert(top.bounds, to: root)
+        // A 30pt alignment rect gives the legacy rounded button a 42pt frame, including
+        // 6pt bezel insets on either side. On macOS 26 its frame and layout width match.
+        let alignment = top.alignmentRect(forFrame: top.frame)
+        let details = "alignment=\(alignment) frame=\(arrowFrame) insets=\(top.alignmentRectInsets) " +
+            "list=\(listFrame) root=\(root.bounds) table=\(table.visibleRect) " +
+            "AX=\(String(describing: top.accessibilityLabel())) tooltip=\(String(describing: top.toolTip))"
+        try check("scroll did not reach the requested row. " + details, NSLocationInRange(65, table.rows(in: table.visibleRect)))
+        try check("arrow needs its icon, accessible name and tooltip. " + details,
+                  top.accessibilityLabel() == "回到顶部" && top.toolTip == "回到顶部并选中第一条记录" &&
+                  top.image != nil && top.imagePosition == .imageOnly)
+        try check("arrow layout or hit area is undersized. " + details,
+                  (28...32).contains(alignment.width) && arrowFrame.width >= 28 && arrowFrame.height >= 18)
+        try check("arrow must sit in the lower right outside the list. " + details,
+                  root.bounds.contains(arrowFrame) && arrowFrame.maxY <= listFrame.minY && arrowFrame.midX > root.bounds.midX)
+        for offset: CGFloat in [-13.5, 0, 13.5] {
+            try check("arrow obstructed at x offset \(offset), hit=\(String(describing: hitView(top, offset: offset))). " + details,
+                      isClickable(top, offset: offset))
+        }
+        click(top)
+        try check("top on an unexpanded page selects first and keeps search and facets",
+                  atTop() && table.numberOfRows == 80 && filtersIntact() && top.isHidden)
+        click(visibleButton("显示更多")!)
+        try check("first added item selected and visible",
+                  table.numberOfRows == 160 && table.selectedRow == 80 &&
+                  NSLocationInRange(80, table.rows(in: table.visibleRect)) && visibleButton("收起") != nil)
+        for title in ["显示更多", "收起", "预览", "复制所选", "回到顶部"] {
+            let control = visibleButton(title)
+            try check("\(title) is hidden or obstructed at minimum width, frame=\(String(describing: control?.frame)). " + details,
+                      control.map { isClickable($0) } == true)
+        }
+        click(top)
+        try check("top preserves expanded rows and keyboard selection", table.numberOfRows == 160 &&
+                  atTop() && filtersIntact() && window.firstResponder === table && visibleButton("收起") != nil)
+        click(visibleButton("显示更多")!)
+        try check("last page keeps collapse, hides more", table.numberOfRows == 168 && visibleButton("显示更多") == nil &&
+                  table.selectedRow == 160 && !top.isHidden && visibleButton("收起") != nil)
+        click(visibleButton("收起")!)
+        try check("collapse restores exactly the first page and lists retain keyboard focus",
+                  table.numberOfRows == 80 && atTop() && filtersIntact() && window.firstResponder === table &&
+                  top.isHidden && visibleButton("收起") == nil && visibleButton("显示更多") != nil)
+        click(visibleButton("显示更多")!)
+        setQuery("没有这种分页样本")
+        try check("new query resets pagination", table.numberOfRows == 0 && visibleButton("收起") == nil && top.isHidden)
+        setQuery("分页样本")
+        try check("new results start with first page", filtersIntact() && table.numberOfRows == 80 && atTop())
+        print("Passed filtered pagination, end-of-results collapse, visible new rows, keyboard focus and unobstructed return-to-top.")
     }
 }
