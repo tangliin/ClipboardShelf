@@ -38,6 +38,11 @@ struct ShortcutChord: Equatable {
             .filter { modifiers & UInt32($0.0) != 0 }.map { $0.1 }.joined() + keyName
     }
 
+    var queueChord: ShortcutChord? {
+        guard modifiers & UInt32(shiftKey) == 0 else { return nil }
+        return ShortcutChord(keyCode: keyCode, modifiers: modifiers | UInt32(shiftKey), keyName: keyName)
+    }
+
     static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.keyCode == rhs.keyCode && lhs.modifiers == rhs.modifiers
     }
@@ -106,6 +111,7 @@ final class HistoryShortcut {
     private static var nextID: UInt32 = 0
     private static var actions: [UInt32: () -> Void] = [:]
     private static var handler: EventHandlerRef?
+    private static var held: Set<UInt32> = []
 
     private let registration: (id: UInt32, hotKey: EventHotKeyRef)
 
@@ -120,6 +126,7 @@ final class HistoryShortcut {
         Self.onMain {
             UnregisterEventHotKey(hotKey)
             Self.actions.removeValue(forKey: id)
+            Self.held.remove(id)
             Self.removeUnusedHandler()
         }
     }
@@ -127,8 +134,9 @@ final class HistoryShortcut {
     private static func register(_ chord: ShortcutChord, action: @escaping () -> Void)
         -> (UInt32, EventHotKeyRef)? {
         if handler == nil {
-            var event = EventTypeSpec(eventClass: OSType(kEventClassKeyboard),
-                                      eventKind: UInt32(kEventHotKeyPressed))
+            var events = [kEventHotKeyPressed, kEventHotKeyReleased].map {
+                EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32($0))
+            }
             let status = InstallEventHandler(GetApplicationEventTarget(), { _, event, _ in
                 var pressed = EventHotKeyID()
                 let result = GetEventParameter(event, EventParamName(kEventParamDirectObject),
@@ -138,9 +146,11 @@ final class HistoryShortcut {
                       let action = HistoryShortcut.actions[pressed.id] else {
                     return OSStatus(eventNotHandledErr)
                 }
-                action()
+                if GetEventKind(event) == UInt32(kEventHotKeyReleased) {
+                    HistoryShortcut.held.remove(pressed.id)
+                } else if HistoryShortcut.held.insert(pressed.id).inserted { action() }
                 return noErr
-            }, 1, &event, nil, &handler)
+            }, 2, &events, nil, &handler)
             guard status == noErr else { return nil }
         }
         repeat { nextID &+= 1 } while actions[nextID] != nil

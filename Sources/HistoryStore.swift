@@ -11,14 +11,16 @@ struct Clip {
     let isFavorite: Bool
     let favoriteName: String
     let kind: ClipKind
+    let searchText: String
 
-    init(id: Int64, text: String, copiedAt: Date, isFavorite: Bool, favoriteName: String, kind: ClipKind = .text) {
+    init(id: Int64, text: String, copiedAt: Date, isFavorite: Bool, favoriteName: String, kind: ClipKind = .text, searchText: String? = nil) {
         self.id = id
         self.text = text
         self.copiedAt = copiedAt
         self.isFavorite = isFavorite
         self.favoriteName = favoriteName
         self.kind = kind
+        self.searchText = searchText ?? text
     }
 }
 
@@ -72,10 +74,17 @@ private enum HistoryError: LocalizedError {
     }
 }
 
+struct StorageUsage {
+    let totalBytes: Int64
+    let imageBytes: Int64
+    let limitBytes: Int64
+}
+
 final class HistoryStore {
     private let url: URL
     private let database: OpaquePointer
-    private let lock = NSLock()
+    // A transaction holds the same lock across several statement helpers.
+    private let lock = NSRecursiveLock()
 
     init(url: URL) throws {
         self.url = url
@@ -98,6 +107,11 @@ final class HistoryStore {
         sqlite3_busy_timeout(handle, 5000)
         try registerSearchMatcher()
         try execute("PRAGMA secure_delete = ON;")
+        // New databases return freed pages to the filesystem without a later rebuild.
+        var fileInfo = stat()
+        if fstat(file, &fileInfo) == 0 && fileInfo.st_size == 0 {
+            try execute("PRAGMA auto_vacuum = FULL;")
+        }
         try execute("BEGIN IMMEDIATE;")
         do {
             let version = try statement("PRAGMA user_version;") { stmt in
@@ -105,7 +119,7 @@ final class HistoryStore {
                 guard result == SQLITE_ROW else { throw HistoryError.storage(result) }
                 return sqlite3_column_int(stmt, 0)
             }
-            guard (0...3).contains(version) else { throw HistoryError.format }
+            guard (0...4).contains(version) else { throw HistoryError.format }
             if version == 0 {
                 try execute("""
                     CREATE TABLE IF NOT EXISTS clips (
@@ -117,6 +131,7 @@ final class HistoryStore {
             }
             if version < 2 { try migrateToVersion2() }
             if version < 3 { try migrateToVersion3() }
+            if version < 4 { try migrateToVersion4() }
             try execute("COMMIT;")
         } catch {
             try? execute("ROLLBACK;")
@@ -210,7 +225,105 @@ final class HistoryStore {
             """)
     }
 
-    func record(_ content: ClipContent, at date: Date) throws {
+    private func migrateToVersion4() throws {
+        // The side table keeps OCR updates and quota scans away from the original image BLOBs.
+        let contentSize = "length(CAST(text AS BLOB)) + length(CAST(favorite_name AS BLOB)) + COALESCE(length(payload),0)"
+        try execute("""
+            CREATE TABLE history_budget(id INTEGER PRIMARY KEY CHECK(id=1), total INTEGER NOT NULL DEFAULT 0,
+                                        images INTEGER NOT NULL DEFAULT 0, max_bytes INTEGER NOT NULL DEFAULT 0);
+            INSERT INTO history_budget(id) VALUES(1);
+            CREATE TABLE clip_details(clip_id INTEGER PRIMARY KEY, content_bytes INTEGER NOT NULL,
+                                      image_bytes INTEGER NOT NULL, ocr TEXT, ocr_bytes INTEGER NOT NULL DEFAULT 0);
+            CREATE TRIGGER details_added AFTER INSERT ON clip_details BEGIN
+                UPDATE history_budget SET total=total+NEW.content_bytes+NEW.ocr_bytes, images=images+NEW.image_bytes;
+            END;
+            CREATE TRIGGER details_removed AFTER DELETE ON clip_details BEGIN
+                UPDATE history_budget SET total=total-OLD.content_bytes-OLD.ocr_bytes, images=images-OLD.image_bytes;
+            END;
+            CREATE TRIGGER details_resized AFTER UPDATE OF content_bytes,ocr_bytes ON clip_details BEGIN
+                UPDATE history_budget SET total=total+NEW.content_bytes-OLD.content_bytes+NEW.ocr_bytes-OLD.ocr_bytes;
+            END;
+            INSERT INTO clip_details(clip_id,content_bytes,image_bytes)
+                SELECT id, \(contentSize), CASE WHEN kind=2 THEN COALESCE(length(payload),0) ELSE 0 END FROM clips;
+            CREATE TRIGGER clip_added AFTER INSERT ON clips BEGIN
+                INSERT INTO clip_details(clip_id,content_bytes,image_bytes)
+                    SELECT id, \(contentSize), CASE WHEN kind=2 THEN length(payload) ELSE 0 END FROM clips WHERE id=NEW.id;
+            END;
+            CREATE TRIGGER clip_named AFTER UPDATE OF favorite_name ON clips BEGIN
+                UPDATE clip_details SET content_bytes=content_bytes+length(CAST(NEW.favorite_name AS BLOB))-length(CAST(OLD.favorite_name AS BLOB))
+                    WHERE clip_id=NEW.id;
+            END;
+            CREATE TRIGGER clip_removed AFTER DELETE ON clips BEGIN
+                DELETE FROM clip_details WHERE clip_id=OLD.id;
+            END;
+            CREATE INDEX images_waiting_for_ocr ON clip_details(clip_id DESC) WHERE image_bytes>0 AND ocr IS NULL;
+            PRAGMA user_version=4;
+            """)
+    }
+
+    func storageUsage() throws -> StorageUsage {
+        try statement("SELECT total,images,max_bytes FROM history_budget WHERE id=1;") { stmt in
+            guard sqlite3_step(stmt) == SQLITE_ROW else { throw HistoryError.format }
+            return StorageUsage(totalBytes: sqlite3_column_int64(stmt,0), imageBytes: sqlite3_column_int64(stmt,1),
+                                limitBytes: sqlite3_column_int64(stmt,2))
+        }
+    }
+
+    func setStorageLimit(bytes: Int64) throws {
+        guard bytes >= 0 else { throw HistoryError.format }
+        try withinBudget {
+            try statement("UPDATE history_budget SET max_bytes=? WHERE id=1;") { stmt in
+                try check(sqlite3_bind_int64(stmt,1,bytes))
+                try finish(stmt)
+            }
+        }
+        // v1.5 and earlier used SQLite's default page recycling. Opting into a
+        // budget is a convenient time to compact that file once. VACUUM is atomic;
+        // if disk space is tight the logical quota still holds and pages are reused.
+        if bytes > 0 {
+            lock.lock()
+            defer { lock.unlock() }
+            let mode = try statement("PRAGMA auto_vacuum;") { stmt -> Int32 in
+                guard sqlite3_step(stmt) == SQLITE_ROW else { throw HistoryError.format }
+                return sqlite3_column_int(stmt, 0)
+            }
+            if mode == 0 {
+                try? execute("PRAGMA auto_vacuum=FULL; VACUUM;")
+            }
+        }
+    }
+
+    private func withinBudget<T>(_ body: () throws -> T) throws -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        try execute("BEGIN IMMEDIATE;")
+        do {
+            let result = try body()
+            let usage = try storageUsage()
+            if usage.limitBytes > 0 && usage.totalBytes > usage.limitBytes {
+                // Materialize the removal set before any DELETE triggers update the counters.
+                try statement("""
+                    WITH candidates AS MATERIALIZED (
+                        SELECT id, COALESCE(SUM(d.content_bytes+d.ocr_bytes) OVER (
+                            ORDER BY copied_at,id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING),0) AS earlier_bytes
+                        FROM clips JOIN clip_details d ON d.clip_id=id WHERE is_favorite=0
+                    )
+                    DELETE FROM clips WHERE id IN (SELECT id FROM candidates WHERE earlier_bytes < ?);
+                    """) { stmt in
+                    try check(sqlite3_bind_int64(stmt,1,usage.totalBytes - usage.limitBytes))
+                    try finish(stmt)
+                }
+            }
+            try execute("COMMIT;")
+            return result
+        } catch {
+            try? execute("ROLLBACK;")
+            throw error
+        }
+    }
+
+    @discardableResult
+    func record(_ content: ClipContent, at date: Date) throws -> Int64 {
         let label: String
         let kind: ClipKind
         let bytes: Data
@@ -228,17 +341,19 @@ final class HistoryStore {
             guard bytes.count <= ClipImage.maximumBytes else { throw ClipContentError.invalidFiles }
         }
         let hash = Data(SHA256.hash(data: bytes))
-        try statement("""
-            INSERT INTO clips(text,copied_at,kind,media_hash,payload) VALUES(?,?,?,?,?)
-            ON CONFLICT(kind,media_hash) WHERE kind >= 2
-              DO UPDATE SET copied_at = MAX(clips.copied_at,excluded.copied_at);
-            """) { stmt in
-            try bind(label, to: stmt, at: 1)
-            try check(sqlite3_bind_double(stmt, 2, date.timeIntervalSince1970))
-            try check(sqlite3_bind_int(stmt, 3, kind.rawValue))
-            try bind(hash, to: stmt, at: 4)
-            try bind(bytes, to: stmt, at: 5)
-            try finish(stmt)
+        return try withinBudget {
+            try statement("""
+                INSERT INTO clips(text,copied_at,kind,media_hash,payload) VALUES(?,?,?,?,?)
+                ON CONFLICT(kind,media_hash) WHERE kind >= 2
+                  DO UPDATE SET copied_at = MAX(clips.copied_at,excluded.copied_at) RETURNING id;
+                """) { stmt in
+                try bind(label, to: stmt, at: 1)
+                try check(sqlite3_bind_double(stmt, 2, date.timeIntervalSince1970))
+                try check(sqlite3_bind_int(stmt, 3, kind.rawValue))
+                try bind(hash, to: stmt, at: 4)
+                try bind(bytes, to: stmt, at: 5)
+                return try returnedID(stmt)
+            }
         }
     }
 
@@ -264,11 +379,28 @@ final class HistoryStore {
         return readImageData().flatMap(ClipImage.rowThumbnail)
     }
 
+    func content(id: Int64) throws -> ClipContent {
+        let (text, kind) = try statement("SELECT text,kind FROM clips WHERE id=?;") { stmt -> (String, ClipKind) in
+            try check(sqlite3_bind_int64(stmt,1,id))
+            let step = sqlite3_step(stmt)
+            if step == SQLITE_DONE { throw ClipContentError.missingRecord }
+            guard step == SQLITE_ROW else { throw HistoryError.storage(step) }
+            guard let kind = ClipKind(rawValue: sqlite3_column_int(stmt,1)) else { throw HistoryError.format }
+            return (try readText(stmt, column: 0), kind)
+        }
+        if kind == .text || kind == .link { return .text(text) }
+        return try mediaContent(id: id, kind: kind)
+    }
+
     func content(for clip: Clip) throws -> ClipContent {
         if clip.kind == .text || clip.kind == .link { return .text(clip.text) }
+        return try mediaContent(id: clip.id, kind: clip.kind)
+    }
+
+    private func mediaContent(id: Int64, kind: ClipKind) throws -> ClipContent {
         let bytes: Data = try statement("SELECT payload FROM clips WHERE id=? AND kind=?;") { stmt in
-            try check(sqlite3_bind_int64(stmt, 1, clip.id))
-            try check(sqlite3_bind_int(stmt, 2, clip.kind.rawValue))
+            try check(sqlite3_bind_int64(stmt, 1, id))
+            try check(sqlite3_bind_int(stmt, 2, kind.rawValue))
             let result = sqlite3_step(stmt)
             if result == SQLITE_DONE { throw ClipContentError.missingRecord }
             guard result == SQLITE_ROW else { throw HistoryError.storage(result) }
@@ -277,7 +409,7 @@ final class HistoryStore {
                   let raw = sqlite3_column_blob(stmt, 0) else { throw HistoryError.format }
             return Data(bytes: raw, count: size)
         }
-        if clip.kind == .image { return .image(try ClipImage(data: bytes)) }
+        if kind == .image { return .image(try ClipImage(data: bytes)) }
         let names = try JSONDecoder().decode([String].self, from: bytes)
         let urls = try names.map { name -> URL in
             guard let url = URL(string: name) else { throw ClipContentError.invalidFiles }
@@ -286,15 +418,61 @@ final class HistoryStore {
         return .files(try ClipContent.validFiles(urls))
     }
 
-    func record(_ text: String, at date: Date) throws {
+    @discardableResult
+    func record(_ text: String, at date: Date) throws -> Int64 {
+        try withinBudget {
+            try statement("""
+                INSERT INTO clips(text, copied_at, kind) VALUES (?, ?, ?)
+                ON CONFLICT(text) WHERE kind < 2 DO UPDATE SET copied_at = MAX(clips.copied_at, excluded.copied_at) RETURNING id;
+                """) { stmt in
+                try bind(text, to: stmt, at: 1)
+                try check(sqlite3_bind_double(stmt, 2, date.timeIntervalSince1970))
+                try check(sqlite3_bind_int(stmt, 3, ClipKind.isLink(text) ? 1 : 0))
+                return try returnedID(stmt)
+            }
+        }
+    }
+
+    private func returnedID(_ stmt: OpaquePointer) throws -> Int64 {
+        let step = sqlite3_step(stmt)
+        guard step == SQLITE_ROW else { throw HistoryError.storage(step) }
+        let id = sqlite3_column_int64(stmt,0)
+        try finish(stmt)
+        return id
+    }
+
+    func recognizedText(id: Int64) throws -> String? {
+        try statement("SELECT ocr FROM clip_details WHERE clip_id=?;") { stmt in
+            try check(sqlite3_bind_int64(stmt,1,id))
+            let step = sqlite3_step(stmt)
+            if step == SQLITE_DONE { return nil }
+            guard step == SQLITE_ROW else { throw HistoryError.storage(step) }
+            return sqlite3_column_type(stmt,0) == SQLITE_NULL ? nil : try readText(stmt,column:0)
+        }
+    }
+
+    // An id upper bound permits a worker to pass a failed image and retry it in a later pass.
+    func nextImageToIndex(before upperBound: Int64) throws -> Int64? {
         try statement("""
-            INSERT INTO clips(text, copied_at, kind) VALUES (?, ?, ?)
-            ON CONFLICT(text) WHERE kind < 2 DO UPDATE SET copied_at = MAX(clips.copied_at, excluded.copied_at);
+            SELECT clip_id FROM clip_details WHERE image_bytes>0 AND ocr IS NULL AND clip_id < ?
+            ORDER BY clip_id DESC LIMIT 1;
             """) { stmt in
-            try bind(text, to: stmt, at: 1)
-            try check(sqlite3_bind_double(stmt, 2, date.timeIntervalSince1970))
-            try check(sqlite3_bind_int(stmt, 3, ClipKind.isLink(text) ? 1 : 0))
-            try finish(stmt)
+            try check(sqlite3_bind_int64(stmt,1,upperBound))
+            let step = sqlite3_step(stmt)
+            if step == SQLITE_DONE { return nil }
+            guard step == SQLITE_ROW else { throw HistoryError.storage(step) }
+            return sqlite3_column_int64(stmt,0)
+        }
+    }
+
+    func saveRecognizedText(_ text: String, id: Int64) throws {
+        try withinBudget {
+            try statement("UPDATE clip_details SET ocr=?,ocr_bytes=? WHERE clip_id=? AND image_bytes>0 AND ocr IS NULL;") { stmt in
+                try bind(text,to:stmt,at:1)
+                try check(sqlite3_bind_int64(stmt,2,Int64(text.utf8.count)))
+                try check(sqlite3_bind_int64(stmt,3,id))
+                try finish(stmt)
+            }
         }
     }
 
@@ -306,14 +484,16 @@ final class HistoryStore {
         guard limit > 0 else { return [] }
         var conditions: [String] = []
         let hasTerms = query.contains { !$0.isWhitespace }
-        if hasTerms { conditions.append("clip_matches(?3, text, favorite_name)") }
+        let searchable = hasTerms ? "CASE WHEN d.ocr IS NULL OR d.ocr='' THEN text ELSE text || char(10) || d.ocr END" : "text"
+        let from = hasTerms ? "clips JOIN clip_details d ON d.clip_id=clips.id" : "clips"
+        if hasTerms { conditions.append("clip_matches(?3, \(searchable), favorite_name)") }
         if filter.start != nil { conditions.append("copied_at >= ?4") }
         if filter.end != nil { conditions.append("copied_at < ?5") }
         if filter.favoritesOnly { conditions.append("is_favorite = 1") }
         if filter.kind != .all { conditions.append("kind = ?6") }
         let whereClause = conditions.isEmpty ? "" : " WHERE " + conditions.joined(separator: " AND ")
         return try statement("""
-            SELECT id, text, copied_at, is_favorite, favorite_name, kind FROM clips\(whereClause)
+            SELECT id, text, copied_at, is_favorite, favorite_name, kind, \(hasTerms ? searchable : "NULL") FROM \(from)\(whereClause)
             ORDER BY is_favorite DESC, copied_at DESC, id DESC LIMIT ?1 OFFSET ?2;
             """) { stmt in
             try check(sqlite3_bind_int64(stmt, 1, Int64(limit)))
@@ -332,18 +512,21 @@ final class HistoryStore {
                                   text: try readText(stmt, column: 1),
                                   copiedAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 2)),
                                   isFavorite: sqlite3_column_int(stmt, 3) != 0,
-                                  favoriteName: try readText(stmt, column: 4), kind: kind))
+                                  favoriteName: try readText(stmt, column: 4), kind: kind,
+                                  searchText: hasTerms && kind == .image ? try readText(stmt,column:6) : nil))
             }
         }
     }
 
     func setFavorite(id: Int64, favorite: Bool, name: String) throws {
-        try statement("UPDATE clips SET is_favorite = ?, favorite_name = ? WHERE id = ?;") { stmt in
-            try check(sqlite3_bind_int(stmt, 1, favorite ? 1 : 0))
-            let alias = favorite ? name.trimmingCharacters(in: .whitespacesAndNewlines) : ""
-            try bind(alias, to: stmt, at: 2)
-            try check(sqlite3_bind_int64(stmt, 3, id))
-            try finish(stmt)
+        try withinBudget {
+            try statement("UPDATE clips SET is_favorite = ?, favorite_name = ? WHERE id = ?;") { stmt in
+                try check(sqlite3_bind_int(stmt, 1, favorite ? 1 : 0))
+                let alias = favorite ? name.trimmingCharacters(in: .whitespacesAndNewlines) : ""
+                try bind(alias, to: stmt, at: 2)
+                try check(sqlite3_bind_int64(stmt, 3, id))
+                try finish(stmt)
+            }
         }
     }
 

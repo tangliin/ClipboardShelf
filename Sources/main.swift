@@ -6,6 +6,10 @@ private final class ShelfApp: NSObject, NSApplicationDelegate {
     private var store: HistoryStore!
     private var panel: HistoryPanel!
     private var capture: ClipboardCapture!
+    private var imageIndex: ImageTextIndex!
+    private let pasteQueue = PasteQueue()
+    private var nextShortcut: HistoryShortcut?
+    private var nextBinding: ShortcutChord?
     private var shortcut: HistoryShortcut?
     private var selectedChord = ShortcutChord.load(from: .standard)
     private var shortcutLabel: String {
@@ -41,8 +45,11 @@ private final class ShelfApp: NSObject, NSApplicationDelegate {
         }) { [weak self] content in
             guard let self else { return }
             do {
-                try self.store.record(content, at: Date())
+                let id = try self.store.record(content, at: Date())
+                self.pasteQueue.append(id)
+                if case .image = content { self.imageIndex.start() }
                 self.panel.refresh()
+                if self.pasteQueue.phase == .collecting { self.syncQueue() }
             } catch { self.reportStorageError(error) }
         }
         panel = HistoryPanel(search: { [unowned self] query, filter, limit, offset in
@@ -58,6 +65,17 @@ private final class ShelfApp: NSObject, NSApplicationDelegate {
             try prune(days: days)
             prefs.set(days, forKey: "RetentionDays")
         }, loadContent: store.content, loadThumbnail: store.thumbnail)
+        imageIndex = ImageTextIndex(store: store) { [weak self] in self?.panel.refresh() }
+        panel.configureStorage(read: store.storageUsage, set: store.setStorageLimit)
+        panel.configureRecognition(read: store.recognizedText, copy: { [unowned self] text in
+            _ = try capture.copy(.text(text))
+        })
+        panel.configureQueue(pasteQueue, paused: { [unowned self] in paused },
+                             shortcut: { [unowned self] in
+                                 if pasteQueue.phase == .ready { return nextBinding?.label }
+                                 return selectedChord.queueChord?.label
+                             },
+                             action: { [weak self] action in self?.performQueue(action) })
         makeMenuBar()
         let didRegister = registerShortcut(selectedChord)
         Logger(subsystem: "local.clipboardshelf.mac", category: "shortcut").notice("Global shortcut registered: \(didRegister, privacy: .public)")
@@ -82,7 +100,8 @@ private final class ShelfApp: NSObject, NSApplicationDelegate {
         })
         paused = prefs.bool(forKey: "Paused")
         if !paused { capture.start() }
-        refreshStatus()
+        imageIndex.start()
+        syncQueue()
         let timer = Timer(timeInterval: 60, target: self, selector: #selector(cleanup), userInfo: nil, repeats: true)
         timer.tolerance = 5
         RunLoop.main.add(timer, forMode: .common)
@@ -94,15 +113,78 @@ private final class ShelfApp: NSObject, NSApplicationDelegate {
 
     private func registerShortcut(_ chord: ShortcutChord) -> Bool {
         if shortcut != nil && chord == selectedChord { return true }
+        // A temporary queue binding must yield when the user selects it as their history shortcut.
+        if nextBinding == chord { nextShortcut = nil; nextBinding = nil }
         guard let candidate = HistoryShortcut(chord: chord, action: { [weak self] in
             guard let self, !self.panel.keepCurrentShortcutIfRecording() else { return }
             self.togglePanel()
-        }) else { return false }
+        }) else { syncQueue(); return false }
 
         // Keep the working binding until macOS accepts its replacement.
         shortcut = candidate
         selectedChord = chord
+        syncQueue()
         return true
+    }
+
+    private func syncQueue() {
+        let desired = pasteQueue.phase == .ready && shortcut != nil ? selectedChord.queueChord : nil
+        if nextBinding != desired {
+            nextShortcut = nil
+            nextBinding = nil
+            if let desired, let registered = HistoryShortcut(chord: desired, action: { [weak self] in
+                guard let self, self.panel.allowsQueueShortcut else { return }
+                self.performQueue(.next)
+            }) {
+                nextShortcut = registered
+                nextBinding = desired
+            }
+        }
+        panel.refreshQueue()
+        refreshStatus()
+    }
+
+    private func performQueue(_ action: QueueAction) {
+        switch action {
+        case .start:
+            guard !paused, pasteQueue.phase == .idle else { return }
+            capture.captureChange() // Flush the last pre-session copy outside the queue.
+            pasteQueue.start()
+            panel.showPasteHint("已开始收集。复制所需内容后，选择「结束并复制第一条」。")
+            if panel.isVisible && NSApp.isActive { panel.dismiss(); restoreFocus() }
+        case .finish:
+            guard pasteQueue.phase == .collecting else { return }
+            if !paused { capture.captureChange() } // Include the last copy even before the next poll.
+            pasteQueue.finish()
+            if pasteQueue.phase == .ready { performQueue(.next); return }
+            panel.showPasteHint("收集已结束，没有新复制的内容。")
+        case .next:
+            guard pasteQueue.phase == .ready, panel.allowsQueueShortcut else { return }
+            let index = pasteQueue.position + 1, total = pasteQueue.count
+            do {
+                let copied = try pasteQueue.take { [unowned self] id in _ = try capture.copy(store.content(id: id)) }
+                guard copied else { return }
+                autoPaste.cancel()
+                if panel.isVisible && NSApp.isActive { panel.dismiss(); restoreFocus() }
+                let hint = index == total ? "已复制最后一条（\(index)/\(total)），按 ⌘V 粘贴。" :
+                                             "已复制第 \(index)/\(total) 条，按 ⌘V 粘贴。"
+                panel.showPasteHint(hint)
+            } catch {
+                let hint = error.localizedDescription + " 可在「连续粘贴」中重试或跳过。"
+                if !panel.isVisible || !NSApp.isActive { openHistory() }
+                panel.showPasteHint(hint)
+            }
+        case .skip:
+            pasteQueue.skipFailed()
+        case .cancel:
+            pasteQueue.cancel()
+            panel.showPasteHint("已取消连续粘贴。")
+        }
+        syncQueue()
+    }
+
+    @objc private func queueMenuAction(_ item: NSMenuItem) {
+        if let action = QueueAction(rawValue: item.tag) { performQueue(action) }
     }
 
     private func prune(days: Int) throws {
@@ -152,11 +234,16 @@ private final class ShelfApp: NSObject, NSApplicationDelegate {
     }
 
     private func refreshStatus() {
-        let name = storageError != nil ? "exclamationmark.triangle" : (paused ? "pause.circle" : "list.clipboard")
+        let name = storageError != nil ? "exclamationmark.triangle" :
+                   (pasteQueue.phase != .idle ? "square.stack.3d.up" : (paused ? "pause.circle" : "list.clipboard"))
         let button = statusItem?.button
         button?.image = NSImage(systemSymbolName: name, accessibilityDescription: "拾贴")
         if button?.image == nil { button?.title = "拾贴" }
-        button?.toolTip = paused ? "拾贴（已暂停）" : "拾贴 · 打开历史 \(shortcutLabel)，右键显示菜单"
+        if pasteQueue.phase == .idle {
+            button?.toolTip = paused ? "拾贴（已暂停）" : "拾贴 · 打开历史 \(shortcutLabel)，右键显示菜单"
+        } else {
+            button?.toolTip = "拾贴 · " + pasteQueue.progress + (nextBinding.map { " · 复制下一条 " + $0.label } ?? "")
+        }
     }
 
     @objc private func statusClicked() {
@@ -173,14 +260,31 @@ private final class ShelfApp: NSObject, NSApplicationDelegate {
             let item = menu.addItem(withTitle: title, action: selector, keyEquivalent: "")
             item.target = self
         }
+        let queueItem = NSMenuItem(title: pasteQueue.progress, action: nil, keyEquivalent: "")
+        let sub = NSMenu()
+        sub.autoenablesItems = false
+        for (title, action, enabled) in pasteQueue.actions(paused: paused) {
+            let label = action == .next ? title + (nextBinding.map { "   " + $0.label } ?? "") : title
+            let option = NSMenuItem(title: label, action: #selector(queueMenuAction(_:)), keyEquivalent: "")
+            option.tag = action.rawValue
+            option.target = self
+            option.isEnabled = enabled
+            sub.addItem(option)
+        }
+        queueItem.submenu = sub
+        menu.insertItem(queueItem, at: 1)
         menu.popUp(positioning: nil, at: NSPoint(x: 0, y: -2), in: button)
     }
 
     @objc private func togglePause() {
+        if !paused && pasteQueue.phase == .collecting { capture.captureChange() }
         paused.toggle()
         prefs.set(paused, forKey: "Paused")
-        if paused { capture.stop() } else { capture.start() }
-        refreshStatus()
+        if paused {
+            capture.stop()
+            if pasteQueue.phase == .collecting { pasteQueue.finish() }
+        } else { capture.start() }
+        syncQueue()
     }
 
     private func togglePanel() {

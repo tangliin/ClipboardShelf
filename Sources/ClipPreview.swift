@@ -17,12 +17,20 @@ private final class PreviewSheet: NSPanel {
 
 final class ClipPreview: NSObject {
     private var sheet: PreviewSheet?
+    private var loadRecognition: (() throws -> String?)?
+    private var copyRecognition: ((String) throws -> Void)?
+    private var recognition: String?
+    private var recognitionQuery = ""
+    private weak var recognizedView: NSTextView?
+    private weak var recognizedStatus: NSTextField?
+    private weak var copyButton: NSButton?
 
     func show(text: String, query: String, from parent: NSWindow) {
         showText(text, query: query, title: "全文预览", from: parent)
     }
 
-    func show(_ content: ClipContent, query: String, from parent: NSWindow) throws {
+    func show(_ content: ClipContent, query: String, from parent: NSWindow,
+              recognized: (() throws -> String?)? = nil, copyText: ((String) throws -> Void)? = nil) throws {
         switch content {
         case .text(let text):
             show(text: text, query: query, from: parent)
@@ -39,9 +47,67 @@ final class ClipPreview: NSObject {
             view.imageScaling = .scaleProportionallyDown
             view.setAccessibilityLabel(image.label)
             viewport.addSubview(view)
-            present(title: image.label.replacingOccurrences(of: "\n", with: " · "), body: viewport,
-                    firstResponder: nil, from: parent)
+            let title = image.label.replacingOccurrences(of: "\n", with: " · ")
+            guard let recognized, let copyText else {
+                present(title: title, body: viewport, firstResponder: nil, from: parent)
+                return
+            }
+            let caption = NSTextField(labelWithString: "图中文字")
+            caption.font = .systemFont(ofSize: 13, weight: .semibold)
+            let status = NSTextField(labelWithString: "")
+            status.font = .systemFont(ofSize: 11)
+            status.textColor = .secondaryLabelColor
+            let copy = NSButton(title: "复制识别文字", target: self, action: #selector(copyRecognizedText))
+            copy.identifier = .init("copyRecognizedText")
+            let header = NSStackView(views: [caption, status, NSView(), copy])
+            let scroll = NSTextView.scrollableTextView()
+            let text = scroll.documentView as! NSTextView
+            text.isEditable = false
+            text.isSelectable = true
+            text.isRichText = false
+            text.textContainerInset = .init(width: 6, height: 4)
+            text.setAccessibilityLabel("图中文字")
+            let group = NSStackView(views: [viewport, header, scroll])
+            group.orientation = .vertical
+            group.alignment = .leading
+            group.spacing = 6
+            for element in [viewport, header, scroll] as [NSView] {
+                element.widthAnchor.constraint(equalTo: group.widthAnchor).isActive = true
+            }
+            scroll.heightAnchor.constraint(equalToConstant: 82).isActive = true
+            loadRecognition = recognized
+            copyRecognition = copyText
+            recognitionQuery = query
+            recognizedView = text
+            recognizedStatus = status
+            copyButton = copy
+            present(title: title, body: group, firstResponder: nil, from: parent)
+            refreshRecognition()
         }
+    }
+
+    func refreshRecognition() {
+        guard let loadRecognition, let view = recognizedView, let status = recognizedStatus, let copyButton else { return }
+        do {
+            let value = try loadRecognition()
+            if recognition != value || view.string != (value ?? "") {
+                recognition = value
+                _ = setContents(value ?? "", query: recognitionQuery, in: view)
+            }
+            copyButton.isEnabled = value?.isEmpty == false
+            status.stringValue = value == nil ? "正在本机识别…" : (value?.isEmpty == true ? "未识别到文字" : "")
+        } catch {
+            recognition = nil
+            view.string = ""
+            copyButton.isEnabled = false
+            status.stringValue = "暂时无法读取识别结果"
+        }
+    }
+
+    @objc private func copyRecognizedText() {
+        guard let recognition, !recognition.isEmpty, let copyRecognition else { return }
+        do { try copyRecognition(recognition); recognizedStatus?.stringValue = "已复制" }
+        catch { recognizedStatus?.stringValue = "复制失败，请重试" }
     }
 
     private func showText(_ text: String, query: String, title: String, from parent: NSWindow) {
@@ -93,6 +159,9 @@ final class ClipPreview: NSObject {
                         ?? responder
         parent.beginSheet(panel) { [weak self, weak parent, weak previous] _ in
             self?.sheet = nil
+            self?.loadRecognition = nil
+            self?.copyRecognition = nil
+            self?.recognition = nil
             if let parent, parent.isVisible, let previous { parent.makeFirstResponder(previous) }
         }
         panel.makeFirstResponder(firstResponder ?? done)
