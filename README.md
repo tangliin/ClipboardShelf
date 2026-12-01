@@ -20,6 +20,10 @@ Windows 10 / 11 用户可在同一个发布页下载 **Windows-Setup.exe**，或
 
 本应用使用本地临时签名，未经 Apple Developer ID 签名和公证。首次打开下载的版本时，macOS 可能提示无法验证开发者。你可以查看 Apple 对该提示的说明，也可以按下文从源码构建。[Apple 支持：在 Mac 上安全地打开 App](https://support.apple.com/zh-cn/102445)
 
+## 1.6.1 的修复
+
+「全部记录」按最近复制时间排列，新复制的文字、链接、图片或文件都在第一行。再次复制同一项会把原记录移到最上面，同时保留收藏和名称。日期、类型和搜索条件会先筛选记录，再按最近复制时间排列。
+
 ## 1.6 的新功能
 
 - **搜图中的文字。** 复制活动海报后，直接搜图里的「读书会」就能找到它。按空格预览，点「复制图中文字」提取识别结果。回车仍取用原图。已有图片也会逐张在本机识别。Windows 按已安装的中英文 OCR 语言包工作。
@@ -79,7 +83,7 @@ Windows 10 / 11 用户可在同一个发布页下载 **Windows-Setup.exe**，或
 | --- | --- |
 | `bash ./build.sh` | 生成 `build/拾贴.app`，可直接打开 |
 | `bash ./test.sh` | 运行剪贴板读取、历史存储和快捷键测试 |
-| `bash ./package.sh` | 生成通用安装包 `build/ClipboardShelf-1.6-universal.dmg` |
+| `bash ./package.sh` | 生成通用安装包 `build/ClipboardShelf-1.6.1-universal.dmg` |
 
 ## 提意见或报告问题
 
