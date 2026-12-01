@@ -57,7 +57,7 @@ final class ClipPreview: NSObject {
             let status = NSTextField(labelWithString: "")
             status.font = .systemFont(ofSize: 11)
             status.textColor = .secondaryLabelColor
-            let copy = NSButton(title: "复制识别文字", target: self, action: #selector(copyRecognizedText))
+            let copy = NSButton(title: "复制图中文字", target: self, action: #selector(copyRecognizedText))
             copy.identifier = .init("copyRecognizedText")
             let header = NSStackView(views: [caption, status, NSView(), copy])
             let scroll = NSTextView.scrollableTextView()
