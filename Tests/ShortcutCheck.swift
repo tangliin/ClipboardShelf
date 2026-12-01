@@ -38,6 +38,7 @@ struct ShortcutCheck {
         let shifted = try ShortcutChord(event: key(kVK_ANSI_Grave, flags: [.command, .shift], characters: "~"))
         precondition(ShortcutChord.load(from: prefs) == grave && .standard != shifted)
         precondition(ShortcutChord.standard.label == "⌘`")
+        precondition(ShortcutChord.standard.queueChord == shifted && shifted.queueChord == nil)
 
         // Existing installations may have explicitly saved the earlier default or another chord.
         prefs.set(["keyCode": kVK_ANSI_V, "modifiers": controlKey | shiftKey, "keyName": "V"],

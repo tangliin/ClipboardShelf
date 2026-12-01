@@ -2,8 +2,15 @@ import AppKit
 
 final class HistoryWindow: NSPanel {
     var pickResult: ((Int) -> Void)?
+    var copyNext: (() -> Void)?
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if event.type == .keyDown, event.modifierFlags.intersection([.command, .shift, .option, .control]) == [.command, .shift],
+           event.charactersIgnoringModifiers?.lowercased() == "n", attachedSheet == nil, isKeyWindow,
+           (firstResponder as? NSTextView)?.hasMarkedText() != true, let copyNext {
+            if !event.isARepeat { copyNext() }
+            return true
+        }
         if handleResultShortcut(event, foreground: NSApp.isActive && isKeyWindow, responder: firstResponder) { return true }
         return super.performKeyEquivalent(with: event)
     }
@@ -68,6 +75,7 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
     private let setFavorite: (Int64, Bool, String) throws -> Void
     private let preview = ClipPreview()
     private let loadContent: (Clip) throws -> ClipContent
+    private let thumbnails: HistoryThumbnails?
     private let scope = NSSegmentedControl(labels: ["全部记录", "收藏夹"], trackingMode: .selectOne, target: nil, action: nil)
     private let periods = NSPopUpButton()
     private let kinds = NSPopUpButton()
@@ -85,9 +93,26 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
                                  backing: .buffered, defer: false)
     private let query = NSSearchField()
     private let table = HistoryTableView()
-    private let settingsSheet = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 464, height: 340),
+    private let settingsSheet = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 510, height: 560),
                                         styleMask: [.titled], backing: .buffered, defer: false)
     private let settingsMessage = NSTextField(wrappingLabelWithString: "")
+    private let limitMenu = NSPopUpButton()
+    private let usageLabel = NSTextField(labelWithString: "—")
+    private let imageUsageLabel = NSTextField(labelWithString: "—")
+    private let usageNote = SettingsLayout.caption("")
+    private let queueHelp = SettingsLayout.caption("")
+    private let settingsScroll = NSScrollView()
+    private static let limits: [Int64] = [0, 100 << 20, 500 << 20, 1 << 30, 5 << 30]
+    private var savingLimit = false
+    private var getUsage: (() throws -> StorageUsage)?
+    private var setLimit: ((Int64) throws -> Void)?
+    private var recognizedText: ((Int64) throws -> String?)?
+    private var copyText: ((String) throws -> Void)?
+    private let queueControl = NSPopUpButton(frame: .zero, pullsDown: true)
+    private var queue: PasteQueue?
+    private var queueAction: ((QueueAction) -> Void)?
+    private var queuePaused: (() -> Bool)?
+    private var queueShortcut: (() -> String?)?
     private var rowTerms = SearchTerms("")
     private let daysField = NSTextField()
     private let more = NSButton(title: "显示更多", target: nil, action: nil)
@@ -128,7 +153,9 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
          setFavorite: @escaping (Int64, Bool, String) throws -> Void,
          getDays: @escaping () -> Int,
          setDays: @escaping (Int) throws -> Void,
-         loadContent: @escaping (Clip) throws -> ClipContent = { .text($0.text) }) {
+         loadContent: @escaping (Clip) throws -> ClipContent = { .text($0.text) },
+         loadThumbnail: HistoryThumbnails.Load? = nil) {
+        self.thumbnails = loadThumbnail.map(HistoryThumbnails.init)
         self.loadContent = loadContent
         self.search = search
         self.choose = choose
@@ -138,6 +165,52 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
         self.setDays = setDays
         super.init()
         buildWindow()
+    }
+
+    func configureStorage(read: @escaping () throws -> StorageUsage, set: @escaping (Int64) throws -> Void) {
+        getUsage = read
+        setLimit = set
+    }
+
+    func configureRecognition(read: @escaping (Int64) throws -> String?, copy: @escaping (String) throws -> Void) {
+        recognizedText = read
+        copyText = copy
+    }
+
+    func configureQueue(_ queue: PasteQueue, paused: @escaping () -> Bool,
+                        shortcut: @escaping () -> String?, action: @escaping (QueueAction) -> Void) {
+        self.queue = queue
+        queuePaused = paused
+        queueShortcut = shortcut
+        queueAction = action
+        queueControl.isHidden = false
+        refreshQueue()
+    }
+
+    var allowsQueueShortcut: Bool { window.attachedSheet == nil && recordingAlert == nil }
+
+    func refreshQueue() {
+        guard let queue else { return }
+        window.copyNext = queue.phase == .ready ? { [weak self] in self?.queueAction?(.next) } : nil
+        queueControl.removeAllItems()
+        queueControl.addItem(withTitle: queue.progress)
+        queueControl.item(at: 0)?.image = NSImage(systemSymbolName: "square.stack", accessibilityDescription: nil)
+        queueControl.menu?.autoenablesItems = false
+        for (title, action, enabled) in queue.actions(paused: queuePaused?() == true) {
+            let item = NSMenuItem(title: title, action: #selector(queueMenuAction(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = action.rawValue
+            item.isEnabled = enabled
+            queueControl.menu?.addItem(item)
+        }
+        let binding = queueShortcut?()
+        queueControl.toolTip = queue.phase == .ready ? "复制下一条：\(binding ?? "面板中按 ⇧⌘N")，然后按 ⌘V。" : "按复制先后顺序收集并取用多条记录"
+        queueHelp.stringValue = "收集多条内容后，依次复制到目标应用并按 ⌘V。" +
+            (binding.map { "队列就绪时可按 \($0) 复制下一条。" } ?? "在面板中按 ⇧⌘N 可复制下一条。")
+    }
+
+    @objc private func queueMenuAction(_ sender: NSMenuItem) {
+        if let action = QueueAction(rawValue: sender.tag) { queueAction?(action) }
     }
 
     func configureShortcut(current: @escaping () -> String,
@@ -214,11 +287,16 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
         if let nested = settingsSheet.attachedSheet { settingsSheet.endSheet(nested, returnCode: .cancel) }
         if settingsSheet.sheetParent === window { window.endSheet(settingsSheet) }
         preview.dismiss()
+        table.enumerateAvailableRowViews { rowView, _ in
+            (rowView.view(atColumn: 0) as? HistoryResultView)?.unbindThumbnail()
+        }
         window.orderOut(nil)
     }
 
     func refresh() {
-        guard isVisible else { return }
+        guard isVisible, !savingLimit else { return }
+        preview.refreshRecognition()
+        if settingsSheet.sheetParent != nil { refreshStorage() }
         load(limit: max(pageSize, clips.count), preservingID: selected?.id)
     }
 
@@ -241,7 +319,7 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
         window.level = .floating
         window.hidesOnDeactivate = false
 
-        query.placeholderString = "搜索内容、文件名或收藏名称"
+        query.placeholderString = "搜索内容、图中文字、文件名或收藏名称"
         query.setAccessibilityLabel("搜索剪贴板历史")
         query.delegate = self
         query.sendsSearchStringImmediately = true
@@ -313,7 +391,10 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
         preferences.bezelStyle = .accessoryBarAction
         preferences.setAccessibilityLabel("设置")
         preferences.toolTip = "设置"
-        let searchRow = NSStackView(views: [query, preferences])
+        queueControl.isHidden = true
+        queueControl.bezelStyle = .accessoryBarAction
+        queueControl.setAccessibilityLabel("连续粘贴")
+        let searchRow = NSStackView(views: [query, queueControl, preferences])
         query.setContentHuggingPriority(.defaultLow, for: .horizontal)
         query.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         searchRow.spacing = 10
@@ -352,56 +433,156 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
         daysField.action = #selector(applyDays)
         daysField.widthAnchor.constraint(equalToConstant: 60).isActive = true
         let apply = NSButton(title: "应用", target: self, action: #selector(applyDays))
-        let retention = NSStackView(views: [daysField, NSTextField(labelWithString: "天"), apply])
+        let retention = SettingsLayout.row("普通记录保留", [daysField, NSTextField(labelWithString: "天"), apply])
 
+        limitMenu.addItems(withTitles: ["不限", "100 MiB", "500 MiB", "1 GiB", "5 GiB"])
+        limitMenu.setAccessibilityLabel("历史容量上限")
+        limitMenu.target = self
+        limitMenu.action = #selector(capacityChanged)
+        let capacity = SettingsLayout.row("容量上限", [limitMenu])
+        let amounts = NSStackView(views: [SettingsLayout.value("历史内容总量", usageLabel),
+                                          SettingsLayout.value("其中图片", imageUsageLabel)])
+        amounts.distribution = .fillEqually
+        amounts.spacing = 12
+        let storage = SettingsLayout.card("历史与存储", symbol: "internaldrive", contents: [
+            amounts, retention, capacity, usageNote
+        ])
         let edit = NSButton(title: "更改快捷键", target: self, action: #selector(beginRecording))
         let reset = NSButton(title: "恢复默认", target: self, action: #selector(restoreShortcut))
         reset.toolTip = "恢复默认快捷键 " + ShortcutChord.standard.label
-        shortcutLabel.font = .monospacedSystemFont(ofSize: NSFont.systemFontSize, weight: .medium)
-        let shortcuts = NSStackView(views: [shortcutLabel, edit, reset])
+        shortcutLabel.font = .monospacedSystemFont(ofSize: 12, weight: .medium)
+        let shortcuts = SettingsLayout.row("打开面板", [shortcutLabel, edit, reset])
+        shortcutRow.addArrangedSubview(shortcuts)
+        shortcuts.widthAnchor.constraint(equalTo: shortcutRow.widthAnchor).isActive = true
         autoPaste.target = self
         autoPaste.action = #selector(autoPasteChanged)
         autoPaste.setAccessibilityHelp(pasteExplanation)
-        autoPasteHelp.font = .preferredFont(forTextStyle: .footnote)
-        autoPasteHelp.textColor = .secondaryLabelColor
         autoPasteHelp.stringValue = pasteExplanation
-        autoPasteHelp.preferredMaxLayoutWidth = 408
-
-        func section(_ title: String, in group: NSStackView, views: [NSView]) {
-            let label = NSTextField(labelWithString: title)
-            label.font = .systemFont(ofSize: 13, weight: .semibold)
-            group.orientation = .vertical
-            group.alignment = .leading
-            group.spacing = 6
-            ([label] + views).forEach(group.addArrangedSubview)
-        }
-        let history = NSStackView()
-        section("普通记录保留时间", in: history, views: [retention])
-        section("打开拾贴", in: shortcutRow, views: [shortcuts])
-        section("取用记录", in: autoPasteRow, views: [autoPaste, autoPasteHelp])
+        autoPasteHelp.font = .systemFont(ofSize: 11.5)
+        autoPasteHelp.textColor = .secondaryLabelColor
+        autoPasteHelp.preferredMaxLayoutWidth = 427
+        autoPasteRow.orientation = .vertical
+        autoPasteRow.alignment = .leading
+        autoPasteRow.spacing = 3
+        autoPasteRow.addArrangedSubview(autoPaste)
+        autoPasteRow.addArrangedSubview(autoPasteHelp)
+        autoPasteHelp.widthAnchor.constraint(equalTo: autoPasteRow.widthAnchor).isActive = true
         autoPasteRow.isHidden = true
         shortcutRow.isHidden = true
-        let done = NSButton(title: "完成", target: self, action: #selector(closeSettings))
-        done.keyEquivalent = "\u{1b}"
-        let bottom = NSStackView(views: [settingsMessage, NSView(), done])
-        settingsMessage.font = .preferredFont(forTextStyle: .footnote)
+        let queueCaption = NSTextField(labelWithString: "连续粘贴")
+        let queueSection = NSStackView(views: [queueCaption, queueHelp])
+        queueSection.orientation = .vertical
+        queueSection.alignment = .leading
+        queueSection.spacing = 3
+        queueHelp.widthAnchor.constraint(equalTo: queueSection.widthAnchor).isActive = true
+        let bindings = SettingsLayout.card("快捷键与粘贴", symbol: "keyboard", contents: [
+            shortcutRow, autoPasteRow, queueSection
+        ])
+        let local = SettingsLayout.card("图片文字识别", symbol: "text.viewfinder", contents: [
+            SettingsLayout.caption("自动在本机识别图片中的中英文。可直接搜索图中文字，或在图片预览中复制。")
+        ])
+        let cards = NSStackView(views: [storage, bindings, local])
+        cards.orientation = .vertical
+        cards.alignment = .leading
+        cards.spacing = 10
+        cards.translatesAutoresizingMaskIntoConstraints = false
+        [storage, bindings, local].forEach { $0.widthAnchor.constraint(equalTo: cards.widthAnchor).isActive = true }
+        let document = SettingsDocument()
+        document.translatesAutoresizingMaskIntoConstraints = false
+        document.addSubview(cards)
+        settingsScroll.drawsBackground = false
+        settingsScroll.borderType = .noBorder
+        settingsScroll.hasVerticalScroller = true
+        settingsScroll.autohidesScrollers = true
+        settingsScroll.documentView = document
+        let heading = NSTextField(labelWithString: "拾贴设置")
+        heading.font = .systemFont(ofSize: 21, weight: .semibold)
+        settingsMessage.font = .systemFont(ofSize: 11.5)
         settingsMessage.textColor = .secondaryLabelColor
         settingsMessage.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        let stack = NSStackView(views: [history, shortcutRow, autoPasteRow, NSView(), bottom])
-        stack.orientation = .vertical
-        stack.alignment = .leading
-        stack.spacing = 15
-        stack.translatesAutoresizingMaskIntoConstraints = false
+        let done = NSButton(title: "完成", target: self, action: #selector(closeSettings))
+        done.keyEquivalent = "\u{1b}"
+        let footer = NSStackView(views: [settingsMessage, NSView(), done])
         let root = ShelfPaperView()
         settingsSheet.contentView = root
-        root.addSubview(stack)
+        for view in [heading, settingsScroll, footer] as [NSView] {
+            view.translatesAutoresizingMaskIntoConstraints = false
+            root.addSubview(view)
+        }
         NSLayoutConstraint.activate([
-            stack.topAnchor.constraint(equalTo: root.topAnchor, constant: 20),
-            stack.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 22),
-            stack.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -22),
-            stack.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -16),
-            bottom.widthAnchor.constraint(equalTo: stack.widthAnchor)
+            heading.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 20),
+            heading.topAnchor.constraint(equalTo: root.topAnchor, constant: 14),
+            settingsScroll.topAnchor.constraint(equalTo: heading.bottomAnchor, constant: 12),
+            settingsScroll.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 16),
+            settingsScroll.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -16),
+            settingsScroll.bottomAnchor.constraint(equalTo: footer.topAnchor, constant: -8),
+            document.widthAnchor.constraint(equalTo: settingsScroll.contentView.widthAnchor),
+            cards.leadingAnchor.constraint(equalTo: document.leadingAnchor, constant: 2),
+            cards.trailingAnchor.constraint(equalTo: document.trailingAnchor, constant: -2),
+            cards.topAnchor.constraint(equalTo: document.topAnchor, constant: 1),
+            cards.bottomAnchor.constraint(equalTo: document.bottomAnchor, constant: -2),
+            footer.leadingAnchor.constraint(equalTo: root.leadingAnchor, constant: 20),
+            footer.trailingAnchor.constraint(equalTo: root.trailingAnchor, constant: -20),
+            footer.bottomAnchor.constraint(equalTo: root.bottomAnchor, constant: -12)
         ])
+        settingsSheet.autorecalculatesKeyViewLoop = true
+    }
+
+    private func refreshStorage() {
+        usageNote.stringValue = "达到上限时，先清理最早的未收藏记录。收藏始终保留。"
+        guard !savingLimit, let getUsage else { limitMenu.isEnabled = false; return }
+        do {
+            let usage = try getUsage()
+            usageLabel.stringValue = SettingsLayout.byteCount(usage.totalBytes)
+            imageUsageLabel.stringValue = SettingsLayout.byteCount(usage.imageBytes)
+            if let index = Self.limits.firstIndex(of: usage.limitBytes) { limitMenu.selectItem(at: index) }
+            if usage.limitBytes > 0 && usage.totalBytes > usage.limitBytes {
+                usageNote.stringValue = "收藏占用已超过上限。收藏将继续保留。"
+            }
+            limitMenu.isEnabled = setLimit != nil
+        } catch {
+            usageLabel.stringValue = "—"
+            imageUsageLabel.stringValue = "—"
+            limitMenu.isEnabled = false
+            settingsNote(error.localizedDescription, error: true)
+        }
+    }
+
+    @objc private func capacityChanged() {
+        guard !savingLimit, let getUsage, let setLimit, Self.limits.indices.contains(limitMenu.indexOfSelectedItem) else { return }
+        let limit = Self.limits[limitMenu.indexOfSelectedItem]
+        func save() {
+            savingLimit = true
+            limitMenu.isEnabled = false
+            settingsNote("正在应用上限并整理历史…")
+            DispatchQueue.global(qos: .userInitiated).async {
+                let result = Result { try setLimit(limit) }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    self.savingLimit = false
+                    switch result {
+                    case .success: self.settingsNote("已保存容量上限。")
+                    case .failure(let error): self.settingsNote(error.localizedDescription, error: true)
+                    }
+                    self.refreshStorage()
+                    self.refresh()
+                }
+            }
+        }
+        do {
+            let usage = try getUsage()
+            guard limit != usage.limitBytes else { return }
+            if limit > 0 && limit < usage.totalBytes {
+                let warning = NSAlert()
+                warning.messageText = "将容量上限设为 \(SettingsLayout.byteCount(limit))？"
+                warning.informativeText = "将清理最早的未收藏记录，已清理的记录无法恢复。收藏会保留。"
+                warning.addButton(withTitle: "取消")
+                warning.addButton(withTitle: "应用上限")
+                warning.beginSheetModal(for: settingsSheet) { [weak self] choice in
+                    if choice == .alertSecondButtonReturn { save() } else { self?.refreshStorage() }
+                }
+            } else { save() }
+        } catch { settingsNote(error.localizedDescription, error: true); refreshStorage() }
     }
 
     @objc private func showSettings() {
@@ -410,6 +591,11 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
         if let currentShortcut { shortcutLabel.stringValue = currentShortcut() }
         syncAutoPasteSetting()
         settingsNote("")
+        refreshStorage()
+        refreshQueue()
+        let available = (window.screen ?? NSScreen.main)?.visibleFrame.size ?? NSSize(width: 700, height: 700)
+        settingsSheet.setContentSize(.init(width: min(510, available.width - 32), height: min(555, available.height - 84)))
+        settingsScroll.contentView.scroll(to: .zero)
         window.beginSheet(settingsSheet) { [weak self] _ in
             guard let self, self.window.isVisible else { return }
             self.window.makeFirstResponder(self.query)
@@ -650,7 +836,9 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
 
     @objc private func previewSelected() {
         guard let clip = selected, window.attachedSheet == nil else { return }
-        do { try preview.show(loadContent(clip), query: query.stringValue, from: window) }
+        let read: (() throws -> String?)? = recognizedText.map { getter in { try getter(clip.id) } }
+        do { try preview.show(loadContent(clip), query: query.stringValue, from: window,
+                              recognized: read, copyText: copyText) }
         catch { note(error.localizedDescription, error: true) }
     }
 
@@ -740,13 +928,18 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
             ?? HistoryResultView(frame: .zero)
         cell.identifier = identifier
         let clip = clips[row]
-        cell.display(rowTerms.row(text: clip.text, alias: clip.favoriteName), favorite: clip.isFavorite,
-                     date: dateFormatter.string(from: clip.copiedAt), number: row < 9 ? row + 1 : nil, symbol: clip.kind.symbol)
+        cell.display(rowTerms.row(text: rowTerms.words.isEmpty ? clip.text : clip.searchText, alias: clip.favoriteName), favorite: clip.isFavorite,
+                     date: dateFormatter.string(from: clip.copiedAt), number: row < 9 ? row + 1 : nil, symbol: clip.kind.symbol,
+                     imageID: clip.kind == .image ? clip.id : nil, thumbnails: thumbnails)
         return cell
     }
 
     func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? {
         HistoryResultRowView()
+    }
+
+    func tableView(_ tableView: NSTableView, didRemove rowView: NSTableRowView, forRow row: Int) {
+        (rowView.view(atColumn: 0) as? HistoryResultView)?.unbindThumbnail()
     }
 
     func tableViewSelectionDidChange(_ notification: Notification) {

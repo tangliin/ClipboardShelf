@@ -35,10 +35,11 @@ namespace ClipboardShelf
             words = (query ?? "").Split((char[])null, StringSplitOptions.RemoveEmptyEntries);
         }
 
-        public bool Matches(string text, string alias)
+        public bool Matches(string text, string alias, string imageText = null)
         {
             foreach (string word in words)
-                if (text.IndexOf(word, Comparison) < 0 && alias.IndexOf(word, Comparison) < 0) return false;
+                if (text.IndexOf(word, Comparison) < 0 && alias.IndexOf(word, Comparison) < 0 &&
+                    (imageText == null || imageText.IndexOf(word, Comparison) < 0)) return false;
             return true;
         }
 

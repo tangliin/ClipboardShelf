@@ -20,6 +20,10 @@ namespace ClipboardShelf
         public int ImageHeight { get; private set; }
         public int ImageByteCount { get; private set; }
         internal string ImageHash { get; private set; }
+        public string OcrText { get; internal set; }
+        internal string OcrProfile { get; set; }
+        internal long DiskBytes { get; set; }
+        internal long PngBytes { get; set; }
         private string[] paths = new string[0];
         public int FileCount { get { return paths.Length; } }
         public string[] FilePaths { get { return (string[])paths.Clone(); } }
@@ -86,6 +90,13 @@ namespace ClipboardShelf
         private readonly Dictionary<string, Clip> byFiles = new Dictionary<string, Clip>(StringComparer.Ordinal);
         private readonly SortedSet<Clip> newestFirst = new SortedSet<Clip>(new RecentFirstComparer());
 
+        private const int OcrFormat = 0x3143524F;
+        private const int CapacityFormat = 0x31504143;
+        public long TotalBytes { get; private set; }
+        public long ImageBytes { get; private set; }
+        public long MaxBytes { get; private set; }
+        internal long ImageRevision { get; private set; }
+        internal bool HasImages { get { return byImage.Count != 0; } }
         public int RetentionDays { get; private set; }
 
         public HistoryStore(string directory) : this(directory, delegate { return DateTime.UtcNow; }) { }
@@ -99,6 +110,11 @@ namespace ClipboardShelf
             try { RetentionDays = ReadFile(preferencesPath, PreferencesFormat, reader => reader.ReadInt32()); }
             catch (FileNotFoundException) { RetentionDays = 30; }
             if (RetentionDays < 1 || RetentionDays > 3650) throw Damaged(preferencesPath);
+
+            string capacityPath = Path.Combine(this.directory, "capacity.dat");
+            try { MaxBytes = ReadFile(capacityPath, CapacityFormat, reader => reader.ReadInt64()); }
+            catch (FileNotFoundException) { MaxBytes = 0; }
+            if (MaxBytes < 0) throw Damaged(capacityPath);
 
             foreach (string path in Directory.EnumerateFiles(this.directory, "*.clip"))
             {
@@ -146,7 +162,14 @@ namespace ClipboardShelf
                     return Clip.FileItem(id, date, favorite, name, files);
                 });
                 if (byId.ContainsKey(id) || Collection(clip).ContainsKey(Key(clip))) throw Damaged(path);
+                if (clip.Kind == 3) LoadOcr(clip);
                 Index(clip);
+            }
+            foreach (string path in Directory.EnumerateFiles(this.directory, "*.ocr"))
+            {
+                Guid id;
+                if (Guid.TryParseExact(Path.GetFileNameWithoutExtension(path), "N", out id) &&
+                    (Find(id) == null || Find(id).Kind != 3)) TryRemoveDerived(path);
             }
             // A crash after writing the blob or after deleting its metadata can leave only this payload.
             foreach (string path in Directory.EnumerateFiles(this.directory, "*.clipimage"))
@@ -167,12 +190,12 @@ namespace ClipboardShelf
             Prune();
         }
 
-        public void Add(string text)
+        public Clip Add(string text)
         {
-            if (String.IsNullOrEmpty(text)) return;
+            if (String.IsNullOrEmpty(text)) return null;
             Clip old;
             byText.TryGetValue(text, out old);
-            Save(new Clip(old == null ? Guid.NewGuid() : old.Id, text, utcNow(),
+            return Save(new Clip(old == null ? Guid.NewGuid() : old.Id, text, utcNow(),
                           old != null && old.Favorite, old == null ? "" : old.Name), old);
         }
 
@@ -220,7 +243,8 @@ namespace ClipboardShelf
         {
             if (clip == null || clip.Kind != 3) throw new InvalidOperationException("该记录没有图片。");
             string path = ImagePath(clip.Id);
-            using (var stream = File.OpenRead(path))
+            // A thumbnail reader may overlap deletion, retention cleanup or atomic image repair.
+            using (var stream = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete))
             {
                 if (stream.Length != clip.ImageByteCount || stream.Length > MaxImageBytes) throw Damaged(path);
                 using (var reader = new BinaryReader(stream))
@@ -232,7 +256,7 @@ namespace ClipboardShelf
             }
         }
 
-        public void AddImage(byte[] png)
+        public Clip AddImage(byte[] png)
         {
             int w, h;
             if (!PngSize(png,out w,out h)) throw new InvalidDataException("图片超过大小限制或不是有效的 PNG。");
@@ -243,8 +267,7 @@ namespace ClipboardShelf
                 // Leave an existing, intact payload in place when recopying or renaming.
                 string existing = ImagePath(old.Id);
                 if (!IntactImage(existing,png.Length,digest)) WriteImage(existing,png);
-                Save(old.With(old.Id,utcNow(),old.Favorite,old.Name),old);
-                return;
+                return Save(old.With(old.Id,utcNow(),old.Favorite,old.Name),old);
             }
             using (var stream = new MemoryStream(png,false))
             using (var image = Image.FromStream(stream,false,true))
@@ -253,8 +276,12 @@ namespace ClipboardShelf
             Clip clip = Clip.ImageItem(Guid.NewGuid(),utcNow(),false,"",w,h,png.Length,digest);
             string path = ImagePath(clip.Id);
             WriteImage(path,png);
-            try { Save(clip,null); }
-            catch { File.Delete(path); throw; }
+            try { return Save(clip,null); }
+            catch
+            {
+                if (!File.Exists(ClipPath(clip))) File.Delete(path);
+                throw;
+            }
         }
 
         private static bool IntactImage(string path, int size, string digest)
@@ -278,13 +305,13 @@ namespace ClipboardShelf
             finally { if (File.Exists(temp)) File.Delete(temp); }
         }
 
-        public void AddFiles(string[] paths)
+        public Clip AddFiles(string[] paths)
         {
             if (!AbsolutePaths(paths)) throw new InvalidDataException("文件记录必须包含完整路径。");
             Clip old;
             if (byFiles.TryGetValue(String.Join("\0", paths),out old))
-                Save(old.With(old.Id,utcNow(),old.Favorite,old.Name),old);
-            else Save(Clip.FileItem(Guid.NewGuid(),utcNow(),false,"",paths),null);
+                return Save(old.With(old.Id,utcNow(),old.Favorite,old.Name),old);
+            return Save(Clip.FileItem(Guid.NewGuid(),utcNow(),false,"",paths),null);
         }
 
         public void SetFavorite(Guid id, bool favorite, string name)
@@ -314,7 +341,11 @@ namespace ClipboardShelf
             if (!byId.TryGetValue(id, out clip)) return;
             File.Delete(ClipPath(clip));
             Unindex(clip);
-            if (clip.Kind == 3) File.Delete(ImagePath(id));
+            if (clip.Kind == 3)
+            {
+                try { File.Delete(ImagePath(id)); }
+                finally { File.Delete(OcrPath(id)); }
+            }
         }
 
         public void Prune()
@@ -327,6 +358,101 @@ namespace ClipboardShelf
                 if (!clip.Favorite) expired.Add(clip.Id);
             }
             foreach (Guid id in expired) Delete(id);
+            EnforceCapacity();
+        }
+
+        public Clip Find(Guid id)
+        {
+            Clip clip;
+            return byId.TryGetValue(id, out clip) ? clip : null;
+        }
+
+        public void SetMaxBytes(long bytes)
+        {
+            if (bytes < 0) throw new ArgumentOutOfRangeException("bytes");
+            if (bytes != MaxBytes)
+            {
+                WriteFile(Path.Combine(directory, "capacity.dat"), CapacityFormat, writer => writer.Write(bytes));
+                MaxBytes = bytes;
+            }
+            EnforceCapacity();
+        }
+
+        private void EnforceCapacity()
+        {
+            if (MaxBytes == 0 || TotalBytes <= MaxBytes) return;
+            long remaining = TotalBytes;
+            var victims = new List<Guid>();
+            foreach (Clip clip in newestFirst.Reverse())
+            {
+                if (clip.Favorite) continue;
+                victims.Add(clip.Id);
+                remaining -= clip.DiskBytes;
+                if (remaining <= MaxBytes) break;
+            }
+            foreach (Guid id in victims) Delete(id);
+        }
+
+        private string OcrPath(Guid id) { return Path.Combine(directory, id.ToString("N") + ".ocr"); }
+
+        private void LoadOcr(Clip clip)
+        {
+            string path = OcrPath(clip.Id);
+            var file = new FileInfo(path);
+            if (!file.Exists) return;
+            try
+            {
+                // A derived text file cannot plausibly contain more characters than pixels.
+                // Allow fixed header overhead even for a one-pixel image.
+                if (file.Length > 4096L + 2L * clip.ImageWidth * clip.ImageHeight) throw Damaged(path);
+                ReadFile(path, OcrFormat, delegate(BinaryReader reader) {
+                    if (ReadText(reader) != clip.ImageHash) throw Damaged(path);
+                    string profile = ReadText(reader);
+                    string text = ReadText(reader);
+                    if (profile.Length == 0 || profile.Length > 256) throw Damaged(path);
+                    clip.OcrText = text; clip.OcrProfile = profile;
+                    return true;
+                });
+            }
+            catch (InvalidDataException)
+            {
+                // Only the derived index is expendable. Keep the image and rebuild on a later idle pass.
+                clip.OcrText = clip.OcrProfile = null;
+                TryRemoveDerived(path);
+            }
+            catch (IOException) { clip.OcrText = clip.OcrProfile = null; }
+            catch (UnauthorizedAccessException) { clip.OcrText = clip.OcrProfile = null; }
+        }
+
+        private static void TryRemoveDerived(string path)
+        {
+            try { File.Delete(path); }
+            catch (IOException) { } // A sharing lock can clear before the next startup sweep.
+            catch (UnauthorizedAccessException) { }
+        }
+
+        internal Queue<Clip> PendingOcr(string profile, ISet<Guid> skipped)
+        {
+            var pending = new Queue<Clip>();
+            foreach (Clip clip in newestFirst)
+                if (clip.Kind == 3 && clip.OcrProfile != profile && !skipped.Contains(clip.Id)) pending.Enqueue(clip);
+            return pending;
+        }
+
+        internal bool SetOcrText(Guid id, string digest, string text, string profile = "local")
+        {
+            Clip clip = Find(id);
+            if (clip == null || clip.Kind != 3 || clip.ImageHash != digest) return false;
+            if (text == null || String.IsNullOrEmpty(profile) || profile.Length > 256) throw new ArgumentException();
+            WriteFile(OcrPath(id), OcrFormat, delegate(BinaryWriter writer) {
+                WriteText(writer, digest); WriteText(writer, profile); WriteText(writer, text);
+            });
+            clip.OcrText = text;
+            clip.OcrProfile = profile;
+            TotalBytes -= clip.DiskBytes; ImageBytes -= clip.PngBytes;
+            Measure(clip);
+            EnforceCapacity();
+            return true;
         }
 
         public List<Clip> Search(string query, DateTime? fromLocal, DateTime? untilLocal, bool favoritesOnly, int kind)
@@ -342,7 +468,7 @@ namespace ClipboardShelf
                 if (clip.CopiedUtc < from) break;
                 if (clip.CopiedUtc >= until || (!clip.Favorite && (favoritesOnly || clip.CopiedUtc < cutoff))) continue;
                 if (kind != 0 && clip.Kind != kind) continue;
-                if (!search.Matches(clip.Text, clip.Name)) continue;
+                if (!search.Matches(clip.Text, clip.Name, clip.OcrText)) continue;
                 (clip.Favorite ? favorites : ordinary).Add(clip);
             }
             favorites.AddRange(ordinary);
@@ -368,21 +494,40 @@ namespace ClipboardShelf
             }
         }
 
+        private static long FileBytes(string path)
+        {
+            var file = new FileInfo(path);
+            return file.Exists ? file.Length : 0;
+        }
+
+        private void Measure(Clip clip)
+        {
+            clip.PngBytes = clip.Kind == 3 ? FileBytes(ImagePath(clip.Id)) : 0;
+            clip.DiskBytes = FileBytes(ClipPath(clip)) + clip.PngBytes +
+                (clip.Kind == 3 ? FileBytes(OcrPath(clip.Id)) : 0);
+            TotalBytes += clip.DiskBytes;
+            ImageBytes += clip.PngBytes;
+        }
+
         private void Index(Clip clip)
         {
             byId.Add(clip.Id, clip);
             Collection(clip).Add(Key(clip), clip);
             newestFirst.Add(clip);
+            if (clip.Kind == 3) ImageRevision++;
+            Measure(clip);
         }
 
         private void Unindex(Clip clip)
         {
+            TotalBytes -= clip.DiskBytes; ImageBytes -= clip.PngBytes;
             byId.Remove(clip.Id);
             Collection(clip).Remove(Key(clip));
             newestFirst.Remove(clip);
+            if (clip.Kind == 3) ImageRevision++;
         }
 
-        private void Save(Clip clip, Clip old)
+        private Clip Save(Clip clip, Clip old)
         {
             WriteFile(ClipPath(clip), clip.Kind < 3 ? ClipFormat : MediaFormat, delegate(BinaryWriter writer)
             {
@@ -405,6 +550,8 @@ namespace ClipboardShelf
             });
             if (old != null) Unindex(old);
             Index(clip);
+            EnforceCapacity();
+            return Find(clip.Id);
         }
 
         // Store exact UTF-16 code units, including NULs, surrogate pairs and unpaired surrogates.

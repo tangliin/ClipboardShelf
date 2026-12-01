@@ -68,6 +68,20 @@ struct ClipImage {
         return NSImage(cgImage: image, size: NSSize(width: image.width, height: image.height))
     }
 
+    // These bytes come from an existing history record. Only frame zero is decoded.
+    // Ask ImageIO for the final display-sized bitmap instead of creating the full original.
+    static func rowThumbnail(data: Data) -> CGImage? {
+        guard !data.isEmpty, data.count <= maximumBytes,
+              let source = CGImageSourceCreateWithData(data as CFData, [kCGImageSourceShouldCache: false] as CFDictionary),
+              let name = CGImageSourceGetType(source), let type = UTType(name as String), supported.contains(type),
+              CGImageSourceGetStatus(source) == .statusComplete,
+              let dimensions = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let width = (dimensions[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
+              let height = (dimensions[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue,
+              width > 0, height > 0, width <= maximumPixels / height else { return nil }
+        return thumbnail(source: source, pixels: 128)
+    }
+
     private static func thumbnail(source: CGImageSource, pixels: Int) -> CGImage? {
         CGImageSourceCreateThumbnailAtIndex(source, 0, [
             kCGImageSourceCreateThumbnailFromImageAlways: true,

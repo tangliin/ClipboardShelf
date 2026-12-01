@@ -26,6 +26,8 @@ namespace ClipboardShelf
         private readonly Button remove = MakeButton("删除");
         private readonly Button use = MakeButton("复制所选");
         private readonly ImageList rowHeight = new ImageList();
+        private readonly ImageThumbnails thumbnails;
+        private readonly Timer thumbnailTimer = new Timer { Interval = 25 };
         private readonly Label searchLabel = MakeLabel("搜索");
         private Font titleFont;
         private int titleLineHeight;
@@ -44,9 +46,28 @@ namespace ClipboardShelf
         private bool adjustingRange;
         private bool calendarOpen;
 
+        private readonly Button queueAction = MakeButton("连续粘贴…");
+        private readonly Button queueCancel = MakeButton("取消队列");
+        private readonly Button queueSkip = MakeButton("跳过此条");
+        private readonly Label queueProgress = MakeLabel("");
+        private readonly FlowLayoutPanel queueState = MakeRow();
+        private PasteQueue pasteQueue;
+        private Action<string> copyOcr;
+        private Func<string> ocrStatus;
+
         public HistoryWindow(HistoryStore store, Action<Clip> copy, Action settings)
         {
             this.store = store;
+            thumbnails = new ImageThumbnails(store.ReadImage);
+            thumbnailTimer.Tick += AdvanceThumbnails;
+            VisibleChanged += delegate
+            {
+                if (!Visible)
+                {
+                    thumbnailTimer.Stop();
+                    thumbnails.Clear();
+                }
+            };
             this.copy = copy;
             this.settings = settings;
             Text = "拾贴";
@@ -67,7 +88,7 @@ namespace ClipboardShelf
             body.Padding = new Padding(14, 11, 14, 9);
             body.ColumnCount = 1;
             body.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-            body.RowCount = 7;
+            body.RowCount = 8;
             for (int row = 0; row < body.RowCount; ++row)
                 body.RowStyles.Add(row == 3 ? new RowStyle(SizeType.Percent, 100) : new RowStyle(SizeType.AutoSize));
             Controls.Add(body);
@@ -99,7 +120,8 @@ namespace ClipboardShelf
             SetupPicker(scope, "记录范围", "全部记录", "收藏夹");
             SetupPicker(period, "复制日期", "全部日期", "今天", "昨天", "近7天", "上周", "自定义日期");
             SetupPicker(kind, "内容类型", "全部类型", "文本", "链接", "图片", "文件");
-            filters.Controls.AddRange(new Control[] { scope, period, kind });
+            queueAction.Visible = false;
+            filters.Controls.AddRange(new Control[] { scope, period, kind, queueAction });
             body.Controls.Add(filters, 0, 1);
 
             foreach (DateTimePicker day in new DateTimePicker[] { start, end })
@@ -167,13 +189,17 @@ namespace ClipboardShelf
             pasteHelp.Dock = DockStyle.Fill;
             pasteHelp.AccessibleName = "粘贴提示";
             pasteHelp.Visible = false;
-            body.Controls.Add(pasteHelp, 0, 5);
+            body.Controls.Add(pasteHelp, 0, 6);
+            queueState.Visible = false;
+            queueProgress.AccessibleName = "连续粘贴进度";
+            queueState.Controls.AddRange(new Control[] { queueProgress, queueSkip, queueCancel });
+            body.Controls.Add(queueState, 0, 5);
 
             status.Dock = DockStyle.Fill;
             status.AutoSize = true;
             status.AccessibleName = "操作状态";
             status.Margin = new Padding(3, 4, 3, 2);
-            body.Controls.Add(status, 0, 6);
+            body.Controls.Add(status, 0, 7);
 
             search.TextChanged += delegate { if (Visible) LoadRows(false); };
             scope.SelectedIndexChanged += delegate { LoadRows(false); };
@@ -208,6 +234,33 @@ namespace ClipboardShelf
             box.Items.AddRange(entries);
             box.SelectedIndex = 0;
             box.Width = 106;
+        }
+
+        internal void ConfigureQueue(PasteQueue queue, Action primary)
+        {
+            pasteQueue = queue;
+            queueAction.Visible = true;
+            queueAction.Click += delegate { primary(); };
+            queueCancel.Click += delegate { queue.Cancel(); };
+            queueSkip.Click += delegate { queue.Skip(); };
+            queue.Changed += RefreshQueue;
+            RefreshQueue();
+        }
+
+        internal void RefreshQueue()
+        {
+            if (pasteQueue == null) return;
+            queueAction.Text = pasteQueue.Collecting ? (pasteQueue.Total == 0 ? "结束收集" : "结束并复制第一条") :
+                pasteQueue.Ready ? "复制下一条" : "连续粘贴…";
+            queueProgress.Text = pasteQueue.Progress + (pasteQueue.Ready ? "　" + pasteQueue.Hint : "");
+            queueState.Visible = pasteQueue.Collecting || pasteQueue.Ready;
+            queueSkip.Visible = pasteQueue.Failed;
+        }
+
+        internal void ConfigureOcr(Func<string> statusProvider, Action<string> copyText)
+        {
+            ocrStatus = statusProvider;
+            copyOcr = copyText;
         }
 
         public void ConfigureAutoPaste(Func<bool> enabled, Action<bool> change)
@@ -361,6 +414,7 @@ namespace ClipboardShelf
                 }
                 finally { list.EndUpdate(); }
                 ResizeColumns();
+                ScheduleThumbnails();
                 UpdateButtons();
                 ShowResultCount();
             }
@@ -400,6 +454,11 @@ namespace ClipboardShelf
         {
             if (clip.Kind == 3)
             {
+                if (!String.IsNullOrWhiteSpace(search.Text) && !String.IsNullOrWhiteSpace(clip.OcrText))
+                {
+                    var found = resultSearch.Row(clip.OcrText, String.IsNullOrWhiteSpace(clip.Name) ? clip.Text : clip.Name);
+                    if (found.SnippetMatches.Count != 0) return found;
+                }
                 string size = clip.ImageByteCount < 1024 ? clip.ImageByteCount + " B" :
                     clip.ImageByteCount < 1024 * 1024 ? (clip.ImageByteCount / 1024d).ToString("0.#") + " KB" :
                     (clip.ImageByteCount / (1024d * 1024)).ToString("0.#") + " MB";
@@ -434,7 +493,7 @@ namespace ClipboardShelf
             switch (clip.Kind)
             {
                 case 2: return "链接";
-                case 3: return "图片";
+                case 3: return String.IsNullOrWhiteSpace(clip.Name) ? "图片" : clip.Text;
                 case 4: return "文件 · " + clip.FileCount + " 项";
                 default: return "文本";
             }
@@ -508,11 +567,26 @@ namespace ClipboardShelf
                 TextRenderer.MeasureText(e.Graphics, type, list.Font, Size.Empty, TextFormatFlags.NoPadding).Width) + gap;
             int right = r.Right - gap;
             int itemX = number.Right + gap;
-            if (clip.Kind == 3 || clip.Kind == 4)
+            if (clip.Kind == 3)
+            {
+                int edge = ThumbnailEdge();
+                var tile = new Rectangle(itemX, r.Y + (r.Height - edge) / 2, edge, edge);
+                Bitmap image;
+                if (!thumbnails.TryGet(clip, edge, out image)) ScheduleThumbnails();
+                if (image != null) DrawThumbnail(e.Graphics, tile, image, foreground, contrast);
+                else
+                {
+                    int glyph = Math.Min(edge, Math.Max(12, list.Font.Height));
+                    DrawMediaGlyph(e.Graphics, new Rectangle(tile.X + (edge - glyph) / 2,
+                        tile.Y + (edge - glyph) / 2, glyph, glyph), true, contrast ? foreground : Jade);
+                }
+                itemX += edge + gap;
+            }
+            else if (clip.Kind == 4)
             {
                 int glyph = Math.Max(12, list.Font.Height);
                 DrawMediaGlyph(e.Graphics, new Rectangle(itemX, r.Y + (r.Height - glyph) / 2, glyph, glyph),
-                    clip.Kind == 3, contrast ? foreground : Jade);
+                    false, contrast ? foreground : Jade);
                 itemX += glyph + gap;
             }
             int itemWidth = Math.Max(1, right - timeWidth - gap - itemX);
@@ -529,6 +603,73 @@ namespace ClipboardShelf
             meta.Height = detailLineHeight;
             TextRenderer.DrawText(e.Graphics, type, list.Font, meta, secondary, LineFlags | TextFormatFlags.Right);
             if (selected && list.Focused) ControlPaint.DrawFocusRectangle(e.Graphics, Rectangle.Inflate(r, -1, -1), foreground, background);
+        }
+
+        private int ThumbnailEdge()
+        {
+            int margin = Math.Max(4, detailLineHeight / 3);
+            return Math.Max(1, Math.Min(ImageThumbnails.MaxEdge, rowHeight.ImageSize.Height - margin));
+        }
+
+        private void ScheduleThumbnails()
+        {
+            if (!IsDisposed && !Disposing && Visible && WindowState != FormWindowState.Minimized && !thumbnailTimer.Enabled)
+                thumbnailTimer.Start();
+        }
+
+        private void AdvanceThumbnails(object sender, EventArgs e)
+        {
+            if (!Visible || IsDisposed || Disposing || !list.IsHandleCreated || WindowState == FormWindowState.Minimized)
+            {
+                thumbnailTimer.Stop();
+                thumbnails.Clear();
+                return;
+            }
+            var visible = new List<Clip>();
+            int first = -1, last = -1;
+            if (rows.Count != 0)
+            {
+                ListViewItem top = list.TopItem;
+                if (top != null) first = top.Index;
+            }
+            Rectangle viewport = list.ClientRectangle;
+            for (int i = first; i >= 0 && i < rows.Count && visible.Count < ImageThumbnails.Capacity; ++i)
+            {
+                Rectangle bounds = list.GetItemRect(i);
+                if (bounds.IsEmpty || bounds.Top >= viewport.Bottom) break;
+                last = i;
+                if (bounds.IntersectsWith(viewport) && rows[i].Kind == 3) visible.Add(rows[i]);
+            }
+            Guid? changed;
+            if (!thumbnails.Advance(visible, ThumbnailEdge(), out changed)) thumbnailTimer.Stop();
+            if (!changed.HasValue) return;
+            for (int i = first; i >= 0 && i <= last; ++i)
+                if (rows[i].Id == changed.Value)
+                {
+                    list.Invalidate(list.GetItemRect(i));
+                    break;
+                }
+        }
+
+        private static void DrawThumbnail(Graphics g, Rectangle tile, Bitmap image, Color foreground, bool contrast)
+        {
+            var photo = new Rectangle(tile.X + (tile.Width - image.Width) / 2,
+                tile.Y + (tile.Height - image.Height) / 2, image.Width, image.Height);
+            using (var paper = new SolidBrush(contrast ? SystemColors.Window : Color.FromArgb(251, 252, 251)))
+                g.FillRectangle(paper, photo);
+            if (!contrast)
+            {
+                int cell = Math.Max(3, (int)Math.Round(4 * g.DpiX / 96));
+                using (var gray = new SolidBrush(Color.FromArgb(216, 222, 219)))
+                    for (int y = 0; y < photo.Height; y += cell)
+                        for (int x = (y / cell % 2) * cell; x < photo.Width; x += 2 * cell)
+                            g.FillRectangle(gray, photo.X + x, photo.Y + y, Math.Min(cell, photo.Width - x),
+                                Math.Min(cell, photo.Height - y));
+            }
+            g.DrawImageUnscaled(image, photo.Location);
+            Color border = contrast ? foreground : Color.FromArgb(157, 172, 165);
+            using (var pen = new Pen(border))
+                g.DrawRectangle(pen, photo.X - 1, photo.Y - 1, photo.Width + 1, photo.Height + 1);
         }
 
         private static void DrawMediaGlyph(Graphics graphics, Rectangle area, bool image, Color color)
@@ -698,8 +839,7 @@ namespace ClipboardShelf
                 Control content;
                 if (image != null)
                 {
-                    content = new PictureBox { Image = image, SizeMode = PictureBoxSizeMode.Zoom,
-                        BackColor = SystemColors.Window, AccessibleName = "剪贴板图片" };
+                    content = ImagePreview(dialog, clip, image);
                 }
                 else if (clip.Kind == 4) content = MakeFileList(clip.FilePaths);
                 else
@@ -719,7 +859,7 @@ namespace ClipboardShelf
                 if (clip.Kind >= 3)
                 {
                     buttons.Controls.Add(MakeLabel(clip.Kind == 3 ? clip.ImageWidth + " × " + clip.ImageHeight + " 像素" : KindLabel(clip)));
-                    dialog.Shown += delegate { if (content.CanFocus) content.Focus(); };
+                    if (clip.Kind == 4) dialog.Shown += delegate { if (content.CanFocus) content.Focus(); };
                 }
                 dialog.Controls.Add(content);
                 dialog.Controls.Add(buttons);
@@ -734,6 +874,83 @@ namespace ClipboardShelf
                     }
                 };
                 dialog.ShowDialog(this);
+            }
+        }
+
+        private Control ImagePreview(Form dialog, Clip clip, Image image)
+        {
+            var tabs = new TabControl { AccessibleName = "图片预览内容" };
+            var photo = new TabPage("原图");
+            photo.Controls.Add(new PictureBox { Image = image, Dock = DockStyle.Fill, SizeMode = PictureBoxSizeMode.Zoom,
+                BackColor = SystemColors.Window, AccessibleName = "剪贴板图片" });
+            var words = new TabPage("图中文字") { Padding = new Padding(6) };
+            var box = new OcrBox { Dock = DockStyle.Fill, ReadOnly = true, DetectUrls = false, HideSelection = false,
+                BackColor = SystemColors.Window, AccessibleName = "已识别文字" };
+            var tools = MakeRow();
+            tools.Dock = DockStyle.Bottom;
+            var copyAll = MakeButton("复制图中文字");
+            var message = MakeLabel("");
+            words.SizeChanged += delegate { message.MaximumSize = new Size(Math.Max(140, words.ClientSize.Width - 24), 0); };
+            tools.Controls.AddRange(new Control[] { copyAll, message });
+            words.Controls.Add(box);
+            words.Controls.Add(tools);
+            tabs.TabPages.Add(photo);
+            tabs.TabPages.Add(words);
+            Action<string> write = delegate(string text)
+            {
+                if (String.IsNullOrEmpty(text) || copyOcr == null) return;
+                try { copyOcr(text); message.Text = "已复制"; }
+                catch (Exception ex) { message.Text = "复制失败：" + ex.Message; }
+            };
+            string originalText = null;
+            box.CopySelection = delegate { write(box.SelectedText); };
+            copyAll.Click += delegate { write(originalText); };
+            var timer = new Timer { Interval = 1000 };
+            Action sync = delegate
+            {
+                Clip current = store.Find(clip.Id);
+                string text = current == null ? clip.OcrText : current.OcrText;
+                originalText = text;
+                box.Text = text ?? "";
+                copyAll.Enabled = copyOcr != null && box.Text.Length > 0;
+                if (text != null)
+                {
+                    timer.Stop();
+                    message.Text = text.Length == 0 ? "未识别到文字" : "";
+                    HighlightTerms(box, search.Text);
+                }
+                else if (current == null) { timer.Stop(); message.Text = "记录已清理"; }
+                else
+                {
+                    string statusText = ocrStatus == null ? null : ocrStatus();
+                    message.Text = String.IsNullOrEmpty(statusText) ? "等待本机文字识别" : statusText;
+                }
+            };
+            timer.Tick += delegate { sync(); };
+            dialog.Disposed += delegate { timer.Dispose(); };
+            if (clip.OcrText == null) timer.Start();
+            sync();
+            if (!String.IsNullOrWhiteSpace(clip.OcrText) && !String.IsNullOrWhiteSpace(search.Text) &&
+                resultSearch.Row(clip.OcrText, String.IsNullOrWhiteSpace(clip.Name) ? clip.Text : clip.Name).SnippetMatches.Count > 0)
+                tabs.SelectedTab = words;
+            dialog.Shown += delegate { if (tabs.SelectedTab == words) box.Focus(); else tabs.Focus(); };
+            tabs.SelectedIndexChanged += delegate { if (tabs.SelectedTab == words) box.Focus(); };
+            return tabs;
+        }
+
+        private sealed class OcrBox : RichTextBox
+        {
+            internal Action CopySelection;
+            protected override void WndProc(ref Message m)
+            {
+                if (m.Msg == 0x0301 && CopySelection != null) { CopySelection(); return; }
+                base.WndProc(ref m);
+            }
+            protected override bool ProcessCmdKey(ref Message m, Keys key)
+            {
+                if ((key == (Keys.Control | Keys.C) || key == (Keys.Control | Keys.Insert)) && CopySelection != null)
+                { CopySelection(); return true; }
+                return base.ProcessCmdKey(ref m, key);
             }
         }
 
@@ -860,6 +1077,13 @@ namespace ClipboardShelf
 
         protected override void Dispose(bool disposing)
         {
+            if (disposing)
+            {
+                thumbnailTimer.Stop();
+                thumbnailTimer.Dispose();
+                if (pasteQueue != null) pasteQueue.Changed -= RefreshQueue;
+                thumbnails.Dispose();
+            }
             base.Dispose(disposing);
             if (disposing)
             {

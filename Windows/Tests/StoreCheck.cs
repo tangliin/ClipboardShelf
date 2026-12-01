@@ -3,6 +3,9 @@ using System.IO;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.Security.Cryptography;
+using System.Diagnostics;
+using System.Threading;
+using System.Text;
 
 namespace ClipboardShelf
 {
@@ -23,6 +26,9 @@ namespace ClipboardShelf
                 CheckMedia(Path.Combine(root,"media-upgrade"));
                 CheckSearchOrder(Path.Combine(root, "search-order"));
                 CheckResultRows();
+                CheckCapacity(Path.Combine(root, "capacity"));
+                CheckIndex(Path.Combine(root, "ocr"));
+                CheckNativeOcr();
                 Console.WriteLine("StoreCheck passed: persistence, deduplication, multi-term search, pin order, filters, expiry, failed writes and corruption.");
             }
             finally { Directory.Delete(root, true); }
@@ -96,6 +102,175 @@ namespace ClipboardShelf
             store.SetFavorite(pic.Id,false,"");
             Check(!File.Exists(blob) && store.Search("",null,null,false,3).Count == 0,"expired favorite cleanup deletes image payload");
             Check(Convert.ToBase64String(oldBytes) == Convert.ToBase64String(File.ReadAllBytes(legacy)), "untouched legacy file is byte-identical");
+        }
+
+        private static byte[] SampleImage(string text)
+        {
+            using (var image = new Bitmap(760, 120, PixelFormat.Format32bppArgb))
+            using (var graphics = Graphics.FromImage(image))
+            using (var font = new Font("Microsoft YaHei", 44, FontStyle.Regular, GraphicsUnit.Pixel))
+            using (var stream = new MemoryStream())
+            {
+                graphics.Clear(Color.White);
+                graphics.DrawString(text, font, Brushes.Black, 18, 24);
+                image.Save(stream, ImageFormat.Png);
+                return stream.ToArray();
+            }
+        }
+
+        private static long HistoryFileBytes(string root)
+        {
+            long length = 0;
+            foreach (string path in Directory.GetFiles(root))
+                if (Path.GetExtension(path) != ".dat") length += new FileInfo(path).Length;
+            return length;
+        }
+
+        private static void CheckCapacity(string root)
+        {
+            DateTime now = DateTime.UtcNow;
+            Func<DateTime> clock = delegate { return now; };
+            var store = new HistoryStore(root, clock);
+            Check(store.MaxBytes == 0 && store.TotalBytes == 0, "capacity default unlimited");
+            byte[] png = SampleImage("capacity");
+            Clip star = store.AddImage(png);
+            store.SetFavorite(star.Id, true, "永久");
+            store.SetOcrText(star.Id, star.ImageHash, "可检索");
+            long protectedBytes = store.TotalBytes;
+            now = now.AddSeconds(1);
+            Clip oldest = store.Add("第一条普通记录");
+            long firstSize = store.TotalBytes - protectedBytes;
+            now = now.AddSeconds(1);
+            Clip recent = store.AddFiles(new string[] { @"C:\example\large-file.iso" });
+            Check(store.ImageBytes == png.Length && store.TotalBytes == HistoryFileBytes(root),
+                "actual payload and metadata sizes, external path excluded");
+            store.SetMaxBytes(store.TotalBytes - firstSize);
+            Check(store.Find(oldest.Id) == null && store.Find(recent.Id) != null && store.Find(star.Id) != null,
+                "oldest nonfavorite evicted first");
+            store.SetMaxBytes(1);
+            Check(store.Find(recent.Id) == null && store.Find(star.Id) != null && store.TotalBytes == protectedBytes,
+                "favorites alone may exceed cap");
+            Check(store.Add("保存队列不得引用已清理记录") == null, "write reports promptly evicted result");
+            store = new HistoryStore(root, clock);
+            Check(store.MaxBytes == 1 && store.TotalBytes == protectedBytes && store.ImageBytes == png.Length &&
+                store.Search("可检索", null, null, true, 3).Count == 1, "cap, stats and protected OCR survive restart");
+            store.SetFavorite(star.Id, false, "");
+            Check(store.TotalBytes == 0 && store.ImageBytes == 0 && HistoryFileBytes(root) == 0,
+                "unfavoriting over quota removes all owned files and counters");
+            store.SetMaxBytes(0);
+            Check(store.Add("再次记录") != null, "unlimited can be restored");
+        }
+
+        private static void Until(Func<bool> predicate, string message)
+        {
+            var watch = Stopwatch.StartNew();
+            while (!predicate())
+            {
+                if (watch.Elapsed.TotalSeconds > 8) throw new Exception(message);
+                Thread.Sleep(10);
+            }
+        }
+
+        private static void CheckIndex(string root)
+        {
+            var store = new HistoryStore(root);
+            byte[] png = SampleImage("old image");
+            Clip pic = store.AddImage(png);
+            store.SetFavorite(pic.Id, true, "发票");
+            store = new HistoryStore(root); // A v1.5.x image has no OCR sidecar.
+            int probes = 0, images = 0;
+            using (var indexer = new ImageOcrIndexer(store, delegate(byte[] input, CancellationToken token) {
+                if (input == null) { Interlocked.Increment(ref probes); return new OcrReply("OK", "zh-CN,en-US", ""); }
+                Check(Convert.ToBase64String(input) == Convert.ToBase64String(png), "OCR reads original image bytes");
+                Interlocked.Increment(ref images);
+                return new OcrReply("OK", "zh-CN,en-US", "合同  Invoice ACME");
+            }))
+            {
+                Until(delegate { indexer.Tick(); return store.Find(pic.Id).OcrText != null; }, "old image backfill failed");
+                for (int i = 0; i < 10; i++) indexer.Tick();
+                Check(images == 1 && probes == 1, "no duplicate recognition");
+            }
+            store = new HistoryStore(root);
+            Check(store.Search("发票 合同 acme", null, null, false, 3).Count == 1 &&
+                  store.Search("ACME", null, null, false, 1).Count == 0, "persisted bilingual index, alias and type filters");
+            store.SetFavorite(pic.Id, true, "新名字");
+            Check(store.AddImage(png).OcrText.Contains("Invoice"), "recapture preserves OCR and identity");
+            int recognized = 0;
+            using (var indexer = new ImageOcrIndexer(store, delegate(byte[] input, CancellationToken token) {
+                if (input != null) Interlocked.Increment(ref recognized);
+                return new OcrReply("OK", "zh-CN,en-US", "");
+            }))
+            {
+                Until(delegate { indexer.Tick(); return indexer.Status.Contains("已启用"); }, "probe failed");
+                for (int i = 0; i < 8; i++) indexer.Tick();
+                Check(recognized == 0, "reopening a completed index does not OCR again");
+            }
+            string sidecar = Path.Combine(root, pic.Id.ToString("N") + ".ocr");
+            File.WriteAllBytes(sidecar, new byte[] { 1, 2 });
+            store = new HistoryStore(root);
+            Check(store.Find(pic.Id).OcrText == null && !File.Exists(sidecar), "damaged derived text rebuilds safely");
+            using (var indexer = new ImageOcrIndexer(store, delegate(byte[] input, CancellationToken token) {
+                return new OcrReply("UNAVAILABLE", "", "language");
+            }))
+            {
+                Until(delegate { indexer.Tick(); return indexer.Status.Contains("语言包"); }, "missing language has actionable message");
+                Check(store.Find(pic.Id).OcrText == null, "unavailable engine is retryable");
+            }
+            Check(store.SetOcrText(pic.Id, pic.ImageHash, ""), "blank result is durable");
+            Check(new HistoryStore(root).Find(pic.Id).OcrText == "", "blank differs from pending");
+            store.Delete(pic.Id);
+            Check(!store.SetOcrText(pic.Id, pic.ImageHash, "late") && !File.Exists(sidecar),
+                "late recognition cannot recreate a deleted image");
+        }
+
+        private static void CheckNativeOcr()
+        {
+            if (Environment.OSVersion.Platform != PlatformID.Win32NT) return;
+            OcrReply probe = WindowsOcr.Run(null, CancellationToken.None);
+            if (probe.Kind == "UNAVAILABLE")
+            {
+                // The same recognizer-language query documented for PowerToys, independent of the
+                // bridge's decoding/types. An installed language must not be mistaken for a skipped test.
+                string query = "try { [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType=WindowsRuntime]" +
+                    "::AvailableRecognizerLanguages | ForEach-Object { $_.LanguageTag } } catch { exit 0 }";
+                string host = Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe");
+                if (File.Exists(host))
+                {
+                    var info = new ProcessStartInfo(host, "-NoProfile -NonInteractive -EncodedCommand " +
+                        Convert.ToBase64String(Encoding.Unicode.GetBytes(query))) {
+                            UseShellExecute = false, RedirectStandardOutput = true, CreateNoWindow = true
+                        };
+                    using (var process = Process.Start(info))
+                    {
+                        var output = process.StandardOutput.ReadToEndAsync();
+                        if (!process.WaitForExit(15000)) { process.Kill(); throw new Exception("OCR capability probe timed out."); }
+                        foreach (string line in output.Result.Split(new char[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+                            Check(!line.StartsWith("en", StringComparison.OrdinalIgnoreCase) &&
+                                !line.StartsWith("zh", StringComparison.OrdinalIgnoreCase),
+                                "OS advertises " + line + " but the OCR bridge reported " + probe.Text);
+                    }
+                }
+                Console.WriteLine("Native Windows OCR unavailable on this host: " + probe.Text);
+                if (Environment.GetEnvironmentVariable("CLIPBOARDSHELF_REQUIRE_OCR") == "1")
+                    throw new Exception("This runner requires native OCR but no available engine was found.");
+                return;
+            }
+            Check(probe.Kind == "OK" && !String.IsNullOrWhiteSpace(probe.Profile),
+                "native OCR language probe failed (" + probe.Kind + ", " + probe.Text + ")");
+            Console.WriteLine("Native system OCR languages: " + probe.Profile);
+            if (probe.Profile.IndexOf("en", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                OcrReply english = WindowsOcr.Run(SampleImage("SHELF 927"), CancellationToken.None);
+                Check(english.Kind == "OK" && english.Text.IndexOf("SHELF", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                    english.Text.Contains("927"), "native OCR recognizes synthetic English pixels (" +
+                    (english.Kind == "OK" ? "text length " + english.Text.Length : english.Kind + ", " + english.Text) + ")");
+            }
+            if (probe.Profile.IndexOf("zh", StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                OcrReply chinese = WindowsOcr.Run(SampleImage("中文文字"), CancellationToken.None);
+                Check(chinese.Kind == "OK" && chinese.Text.Contains("中文"), "native OCR recognizes synthetic Chinese pixels (" +
+                    (chinese.Kind == "OK" ? "text length " + chinese.Text.Length : chinese.Kind + ", " + chinese.Text) + ")");
+            }
         }
 
         private static string[] Marked(string text, System.Collections.Generic.List<MatchSpan> hits)

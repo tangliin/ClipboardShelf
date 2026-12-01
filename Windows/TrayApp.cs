@@ -66,6 +66,18 @@ namespace ClipboardShelf
         private bool autoPasteEnabled;
         private DateTime lastStorageWarning = DateTime.MinValue;
 
+        private readonly PasteQueue queue = new PasteQueue();
+        private readonly ToolStripMenuItem queueMenu = new ToolStripMenuItem("连续粘贴");
+        private readonly ToolStripMenuItem queueCommand = new ToolStripMenuItem();
+        private readonly ToolStripMenuItem queueSkip = new ToolStripMenuItem("跳过此条");
+        private readonly ToolStripMenuItem queueCancel = new ToolStripMenuItem("取消队列");
+        private const int QueueHotKeyId = 3;
+        private bool queueKeyRegistered;
+        private bool queueKeyTried;
+        private bool handlingQueueCommand;
+        private readonly ImageOcrIndexer ocr;
+        private readonly FormsTimer ocrTimer = new FormsTimer { Interval = 1100 };
+
         public TrayApp(string directory)
         {
             store = new HistoryStore(directory);
@@ -75,6 +87,16 @@ namespace ClipboardShelf
             autoPastePath = Path.Combine(directory, "auto-paste.enabled");
             autoPasteEnabled = File.Exists(autoPastePath);
             history.ConfigureAutoPaste(delegate { return autoPasteEnabled; }, SetAutoPaste);
+            ocr = new ImageOcrIndexer(store);
+            history.ConfigureOcr(delegate { return ocr.Status; }, delegate(string text) { MediaClipboard.WriteText(text); });
+            history.ConfigureQueue(queue, QueueCommand);
+            ocrTimer.Tick += delegate
+            {
+                try { if (ocr.Tick()) history.RefreshHistory(); }
+                catch (IOException) { WarnStorage(); }
+                catch (UnauthorizedAccessException) { WarnStorage(); }
+            };
+            ocrTimer.Start();
             history.VisibleChanged += delegate
             {
                 // UseSelection hides the panel immediately before invoking CopyOriginal.
@@ -104,11 +126,18 @@ namespace ClipboardShelf
                 retry.Stop();
                 remainingAttempts = 0;
                 lastSequence = Native.GetClipboardSequenceNumber();
+                if (paused && queue.Collecting) queue.Cancel();
                 pause.Checked = paused;
                 pause.Text = paused ? "继续记录" : "暂停记录";
                 icon.Text = paused ? "拾贴 · 已暂停" : "拾贴";
             };
             menu.Items.Add(show);
+            queueMenu.DropDownItems.AddRange(new ToolStripItem[] { queueCommand, queueSkip, queueCancel });
+            queueCommand.Click += delegate { QueueCommand(); };
+            queueSkip.Click += delegate { queue.Skip(); };
+            queueCancel.Click += delegate { queue.Cancel(); };
+            queue.Changed += SyncQueue;
+            menu.Items.Add(queueMenu);
             menu.Items.Add(pause);
             menu.Items.Add("设置…", null, delegate { ShowSettings(); });
             menu.Items.Add("反馈与建议…", null, delegate
@@ -126,6 +155,7 @@ namespace ClipboardShelf
             if (Register(shortcut, 1)) hotKeyId = 1;
             else Notify("全局快捷键未能注册，请从托盘打开“设置”更换组合。");
             UpdateShortcutLabel();
+            SyncQueue();
         }
 
         private void Notify(string text)
@@ -161,7 +191,7 @@ namespace ClipboardShelf
             }
             lastSequence = sequence;
             if (item == null) return;
-            try { item.Save(store); history.RefreshHistory(); }
+            try { queue.Record(item.Save(store), sequence); history.RefreshHistory(); }
             catch (Exception) { WarnStorage(); }
         }
 
@@ -189,6 +219,91 @@ namespace ClipboardShelf
             });
         }
 
+        private void SyncQueue()
+        {
+            if (queue.Ready && !queueKeyTried)
+            {
+                queueKeyTried = true;
+                if ((shortcut.Modifiers & 4) == 0)
+                    queueKeyRegistered = Register(new Shortcut(shortcut.Modifiers | 4u, shortcut.Key), QueueHotKeyId);
+            }
+            else if (!queue.Ready && queueKeyTried)
+            {
+                if (queueKeyRegistered) Native.UnregisterHotKey(window.Handle, QueueHotKeyId);
+                queueKeyTried = queueKeyRegistered = false;
+            }
+            string chord = queueKeyRegistered ? new Shortcut(shortcut.Modifiers | 4u, shortcut.Key).ToString() : "";
+            queue.Hint = chord.Length > 0 ? chord + " 复制下一条" : "可从面板或托盘复制下一条";
+            queueMenu.Text = queue.Collecting || queue.Ready ? "连续粘贴 · " + queue.Progress : "连续粘贴";
+            queueCommand.Text = queue.Collecting ? (queue.Total == 0 ? "结束收集" : "结束并复制第一条") :
+                queue.Ready ? "复制下一条" : "开始收集新复制的内容";
+            queueCommand.ShortcutKeyDisplayString = chord;
+            queueSkip.Visible = queue.Failed;
+            queueCancel.Visible = queue.Ready || queue.Collecting;
+            history.RefreshQueue();
+        }
+
+        private void QueueCommand()
+        {
+            if (handlingQueueCommand) return;
+            handlingQueueCommand = true;
+            try { RunQueueCommand(); }
+            finally { handlingQueueCommand = false; }
+        }
+
+        private void RunQueueCommand()
+        {
+            if (settings != null || !history.Enabled || closing) return;
+            if (!queue.Collecting && !queue.Ready)
+            {
+                if (paused) { Notify("请先在托盘选择「继续记录」。"); return; }
+                queue.Start(Native.GetClipboardSequenceNumber());
+                if (history.Visible) { history.Hide(); autoPaste.Dismiss(); }
+                Notify("已开始收集。依次复制所需内容，再从面板或托盘结束收集。");
+                return;
+            }
+            if (queue.Collecting)
+            {
+                if (Native.GetClipboardSequenceNumber() != lastSequence)
+                {
+                    remainingAttempts = 8;
+                    ReadCurrent();
+                    if (Native.GetClipboardSequenceNumber() != lastSequence)
+                    { Notify("正在读取最后一次复制，请稍后再结束收集。"); return; }
+                }
+                if (queue.Total == 0) { queue.Cancel(); Notify("收集已结束，没有新的记录。"); return; }
+                queue.Finish();
+            }
+
+            bool wasVisible = history.Visible;
+            if (!wasVisible) autoPaste.Capture(false);
+            if (wasVisible) history.Hide();
+            autoPaste.BeginCopy();
+            try
+            {
+                bool wrote = queue.Take(delegate(Guid id)
+                {
+                    var clip = store.Find(id);
+                    if (clip == null) throw new InvalidOperationException("这条记录已被清理，可重试、跳过或取消。");
+                    MediaClipboard.Write(store, clip);
+                });
+                if (!wrote) return;
+            }
+            catch (Exception ex)
+            {
+                autoPaste.Cancel();
+                if (wasVisible) history.ShowHistory();
+                history.ShowPasteHint("取用失败：" + ex.Message);
+                Notify("取用失败，队列仍停在此条。可从面板或托盘重试、跳过或取消。");
+                return;
+            }
+            // A queue selection always waits for the user's own Ctrl+V, even in automatic text-paste mode.
+            autoPaste.AfterCopy(false, 0, delegate { });
+            string progress = "已复制第 " + queue.Taken + " / " + queue.Total + " 条，请在目标按 Ctrl+V。";
+            history.ShowPasteHint(progress);
+            Notify(progress + (queue.Ready ? queue.Hint + "。" : "队列已完成。"));
+        }
+
         private void SetAutoPaste(bool enabled)
         {
             if (enabled) File.WriteAllText(autoPastePath, "1"); else File.Delete(autoPastePath);
@@ -198,7 +313,13 @@ namespace ClipboardShelf
 
         private void OnHotKey(int id)
         {
-            if (closing || id == 0 || id != hotKeyId) return;
+            if (closing || settings != null || !history.Enabled) return;
+            if (id == QueueHotKeyId)
+            {
+                if (queue.Ready && queueKeyRegistered) QueueCommand();
+                return;
+            }
+            if (id == 0 || id != hotKeyId) return;
             if (history.Visible && history.Enabled && history.ContainsFocus && settings == null)
             {
                 // Windows delivers the registered chord as WM_HOTKEY instead of a local key event.
@@ -224,26 +345,42 @@ namespace ClipboardShelf
         {
             if (hotKeyId != 0 && candidate.Equals(shortcut)) return;
             int newId = hotKeyId == 1 ? 2 : 1;
-            if (!Register(candidate, newId)) throw new InvalidOperationException("此组合已被占用或无法注册，请换一个。");
-            try { candidate.Save(shortcutPath); }
-            catch { Native.UnregisterHotKey(window.Handle, newId); throw; }
+            // A queue's temporary chord must not prevent the user from choosing that key for history.
+            bool wasQueueChord = queueKeyRegistered && candidate.Equals(new Shortcut(shortcut.Modifiers | 4u, shortcut.Key));
+            if (wasQueueChord)
+            {
+                Native.UnregisterHotKey(window.Handle, QueueHotKeyId);
+                queueKeyRegistered = queueKeyTried = false;
+            }
+            try
+            {
+                if (!Register(candidate, newId)) throw new InvalidOperationException("此组合已被占用或无法注册，请换一个。");
+                try { candidate.Save(shortcutPath); }
+                catch { Native.UnregisterHotKey(window.Handle, newId); throw; }
+            }
+            catch { if (wasQueueChord) SyncQueue(); throw; }
             if (hotKeyId != 0) Native.UnregisterHotKey(window.Handle, hotKeyId);
             hotKeyId = newId;
+            if (queueKeyRegistered) Native.UnregisterHotKey(window.Handle, QueueHotKeyId);
+            queueKeyRegistered = queueKeyTried = false;
             shortcut = candidate;
             UpdateShortcutLabel();
+            SyncQueue();
         }
 
         private void ShowSettings()
         {
             if (settings != null) { settings.Activate(); return; }
             using (var form = new Form { Text = "拾贴设置", Font = SystemFonts.MessageBoxFont,
-                AutoScaleMode = AutoScaleMode.Font, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
-                FormBorderStyle = FormBorderStyle.FixedDialog, MinimizeBox = false, MaximizeBox = false,
+                AutoScaleMode = AutoScaleMode.Font, ClientSize = new Size(490, 375), MinimumSize = new Size(350, 255),
+                Padding = new Padding(10), MinimizeBox = false, MaximizeBox = false,
                 ShowInTaskbar = false, StartPosition = history.Visible ? FormStartPosition.CenterParent : FormStartPosition.CenterScreen })
             {
-                var layout = new TableLayoutPanel { AutoSize = true, ColumnCount = 1, Padding = new Padding(12), Dock = DockStyle.Fill };
-                form.Controls.Add(layout);
-                var keys = SettingsSection(layout, hotKeyId == 0 ? "全局快捷键（当前未启用）" : "全局快捷键");
+                var tabs = new TabControl { Dock = DockStyle.Fill, AccessibleName = "设置分类" };
+                var historyPage = SettingsPage(tabs, "历史与存储");
+                var controlsPage = SettingsPage(tabs, "快捷键与粘贴");
+                form.Controls.Add(tabs);
+                var keys = SettingsSection(controlsPage, hotKeyId == 0 ? "全局快捷键（当前未启用）" : "全局快捷键");
                 var ctrl = new CheckBox { Text = "Ctrl", AutoSize = true, Checked = (shortcut.Modifiers & 2) != 0 };
                 var alt = new CheckBox { Text = "Alt", AutoSize = true, Checked = (shortcut.Modifiers & 1) != 0 };
                 var shift = new CheckBox { Text = "Shift", AutoSize = true, Checked = (shortcut.Modifiers & 4) != 0 };
@@ -254,19 +391,36 @@ namespace ClipboardShelf
                     if (((Shortcut.KeyItem)key.Items[i]).Key == shortcut.Key) key.SelectedIndex = i;
                 var applyKey = new Button { Text = "应用快捷键", AutoSize = true };
                 keys.Controls.AddRange(new Control[] { ctrl, alt, shift, win, key, applyKey });
-                var daysRow = SettingsSection(layout, "历史保留");
+                var daysRow = SettingsSection(historyPage, "历史保留");
                 var days = new NumericUpDown { Minimum = 1, Maximum = 3650, Value = store.RetentionDays, AccessibleName = "保留天数", Width = 82 };
                 var applyDays = new Button { Text = "应用天数", AutoSize = true };
                 daysRow.Controls.AddRange(new Control[] { days, new Label { Text = "天（收藏长期保留）",
                     AutoSize = true, Anchor = AnchorStyles.Left }, applyDays });
                 var status = new Label { AutoSize = true, MaximumSize = new Size(420, 0) };
-                var paste = SettingsSection(layout, "粘贴方式");
+                var capacity = SettingsSection(historyPage, "本地存储");
+                var storage = new StorageOptions(store, delegate
+                {
+                    return MessageBox.Show(form, "应用后会先清理最早的普通记录，继续吗？", "降低容量上限",
+                        MessageBoxButtons.OKCancel, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) == DialogResult.OK;
+                }, history.RefreshHistory, status);
+                capacity.Controls.Add(storage);
+                var update = new FormsTimer { Interval = 1000 };
+                update.Tick += delegate { storage.RefreshUsage(); };
+                form.Disposed += delegate { update.Dispose(); };
+                update.Start();
+                var paste = SettingsSection(controlsPage, "粘贴方式");
                 paste.Controls.Add(history.CreatePasteOption(status));
                 paste.SetFlowBreak(paste.Controls[0], true);
                 paste.Controls.Add(new Label { Text = "无法自动粘贴时，可在原输入框按 Ctrl+V。", AutoSize = true });
-                layout.Controls.Add(status);
+                var footer = new TableLayoutPanel { Dock = DockStyle.Bottom, AutoSize = true, ColumnCount = 2 };
+                footer.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+                footer.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+                status.AccessibleName = "设置状态";
+                status.Anchor = AnchorStyles.Left;
+                footer.Controls.Add(status);
+                form.Controls.Add(footer);
                 var close = new Button { Text = "关闭", DialogResult = DialogResult.Cancel, AutoSize = true };
-                layout.Controls.Add(close);
+                footer.Controls.Add(close);
                 form.CancelButton = close;
                 applyKey.Click += delegate
                 {
@@ -294,6 +448,36 @@ namespace ClipboardShelf
             }
         }
 
+        private static TableLayoutPanel SettingsPage(TabControl tabs, string title)
+        {
+            var page = new TabPage(title) { AutoScroll = true, Padding = new Padding(6) };
+            var layout = new TableLayoutPanel { AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                Dock = DockStyle.Top, ColumnCount = 1, GrowStyle = TableLayoutPanelGrowStyle.AddRows };
+            layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+            page.Controls.Add(layout);
+            tabs.TabPages.Add(page);
+            Action fit = delegate
+            {
+                int width = Math.Max(160, page.ClientSize.Width - page.Padding.Horizontal - SystemInformation.VerticalScrollBarWidth - 12);
+                foreach (Control group in layout.Controls)
+                    foreach (Control body in group.Controls)
+                    {
+                        body.MaximumSize = new Size(width, 0);
+                        foreach (Control option in body.Controls)
+                        {
+                            int inner = Math.Max(140, width - 12);
+                            if (option is Label || option is StorageOptions) option.MaximumSize = new Size(inner, 0);
+                            if (option is StorageOptions)
+                                foreach (Control line in option.Controls)
+                                    if (line is Label) line.MaximumSize = new Size(Math.Max(130, inner - 8), 0);
+                        }
+                    }
+            };
+            page.ClientSizeChanged += delegate { fit(); };
+            page.VisibleChanged += delegate { if (page.Visible) fit(); };
+            return layout;
+        }
+
         private static FlowLayoutPanel SettingsSection(TableLayoutPanel layout, string title)
         {
             var group = new GroupBox { Text = title, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
@@ -310,6 +494,10 @@ namespace ClipboardShelf
             if (disposing && !closing)
             {
                 closing = true;
+                queue.Changed -= SyncQueue;
+                if (queueKeyRegistered) Native.UnregisterHotKey(window.Handle, QueueHotKeyId);
+                ocrTimer.Dispose();
+                ocr.Dispose();
                 autoPaste.Dispose();
                 retry.Dispose();
                 prune.Dispose();
