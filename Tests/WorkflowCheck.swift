@@ -83,7 +83,9 @@ struct WorkflowCheck {
         let cell = table.view(atColumn: 0, row: 0, makeIfNecessary: true)!
         let labels = allViews(cell).compactMap { $0 as? NSTextField }
         precondition(labels.contains { $0.stringValue == "⌘1" })
-        let name = labels.first { $0.stringValue == "Jade 收藏" }!
+        let favoriteRow = results.firstIndex { $0.id == aliasClip.id }!
+        let favoriteCell = table.view(atColumn: 0, row: favoriteRow, makeIfNecessary: true)!
+        let name = allViews(favoriteCell).compactMap { $0 as? NSTextField }.first { $0.stringValue == "Jade 收藏" }!
         precondition(name.attributedStringValue.attribute(.backgroundColor, at: 0, effectiveRange: nil) != nil)
         precondition(!allViews(root).contains { ($0 as? NSButton)?.title == "更改快捷键" })
 

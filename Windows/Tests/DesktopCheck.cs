@@ -17,7 +17,7 @@ namespace ClipboardShelf
     {
         private const string Sample = "ClipboardShelf 原生桌面验证 1.3";
         private const int Prepare = 0x8001, State = 0x8002, GrantForeground = 0x8003, Stop = 0x8004;
-        private const int InspectImage = 0x8005, InspectFiles = 0x8006;
+        private const int InspectImage = 0x8005, InspectFiles = 0x8006, HoldClipboard = 0x8007, ReleaseClipboard = 0x8008;
         private const int FirstFocused = 1, SecondFocused = 2, SecretFocused = 4, ExactPaste = 8, Empty = 16;
         private static volatile string stage = "startup";
 
@@ -94,6 +94,8 @@ namespace ClipboardShelf
                     if (fields[0].TextLength == 0 && fields[1].TextLength == 0 && fields[2].TextLength == 0) state |= Empty;
                     m.Result = new IntPtr(state);
                 }
+                else if (m.Msg == HoldClipboard) m.Result = Native.OpenClipboard(Handle) ? new IntPtr(1) : IntPtr.Zero;
+                else if (m.Msg == ReleaseClipboard) m.Result = Native.CloseClipboard() ? new IntPtr(1) : IntPtr.Zero;
                 else if (m.Msg == InspectImage)
                 {
                     try
@@ -206,6 +208,10 @@ namespace ClipboardShelf
                                 panel.Hide();
                             }
                         }
+                        // Ordinary history takes exercise recency in copy mode, independently of the
+                        // queue's enabled-auto-paste fixture and its target-field assertions.
+                        using (var recencyTray = new TrayApp(Path.Combine(temp, "recency-tray")))
+                            CheckRecentPanel(recencyTray, source, pid);
                         stage = "ordered manual paste through the production tray listener";
                         CheckQueueSession(Path.Combine(temp, "queue-tray"), source, pid);
                         Console.WriteLine("Passed Windows two-process clipboard capture, privacy markers, physical hotkey registration, native paste, password and changed-focus fallback.");
@@ -254,7 +260,11 @@ namespace ClipboardShelf
                 WaitFor(delegate { return queue.Total == 2; }, "a second external copy of the same text is included", 2500);
                 Clipboard.SetText("final segment");
                 WaitFor(delegate { return queue.Total == 3; }, "listener captures the last external revision", 2500);
+                Clip beforeTake = store.Search("第一段", null, null, false, 0)[0];
+                Need((Call(source, State) & Empty) != 0, "target field starts empty immediately before the queue take");
                 command.PerformClick();
+                Need(store.Search("", null, null, false, 0)[0].Id == beforeTake.Id &&
+                    store.Find(beforeTake.Id).CopiedUtc > beforeTake.CopiedUtc, "taking a queued item updates exactly that history record");
                 Need(queue.Ready && queue.Taken == 1 && Clipboard.GetText() == "第一段", "finish writes the first native item");
                 Need((Call(source, State) & Empty) != 0, "queue does not auto-paste into the target with auto-paste enabled");
 
@@ -290,6 +300,58 @@ namespace ClipboardShelf
                 }
                 finally { if (reserved) Native.UnregisterHotKey(listener.Handle, 79); }
             }
+        }
+
+        private static void CheckRecentPanel(TrayApp tray, IntPtr source, uint pid)
+        {
+            stage = "latest native clipboard before hotkey and after prolonged clipboard lock";
+            var history = TrayField<HistoryWindow>(tray, "history");
+            var store = TrayField<HistoryStore>(tray, "store");
+            var listener = TrayField<Listener>(tray, "window");
+            var list = (ListView)NamedControl(history, "剪贴板历史记录");
+            int hotkey = TrayField<int>(tray, "hotKeyId");
+            Need(hotkey != 0, "the isolated runner registered its history shortcut");
+            var old = store.Add("原始收藏项");
+            store.SetFavorite(old.Id, true, "较早的收藏");
+            FocusSource(source, pid, 0, true);
+            Call(source, GrantForeground);
+            const string fresh = "面板开启前刚复制的文本";
+            PublishNative(history.Handle, 13, System.Text.Encoding.Unicode.GetBytes(fresh + "\0"), 0, null);
+            Call(listener.Handle, 0x0312, hotkey);
+            Need(history.Visible && list.Items[0].Text.Contains(fresh) && list.SelectedIndices[0] == 0,
+                "immediate hotkey sees the latest clipboard ahead of a favorite");
+            Need(history.TryTakeNumber(Keys.D2, false), "take old favorite via panel");
+            Clip promoted = store.Search("", null, null, false, 0)[0];
+            Need(promoted.Id == old.Id && promoted.CopiedUtc > old.CopiedUtc && promoted.Name == "较早的收藏" &&
+                store.Search("", null, null, false, 0).Count == 2, "native copy promotes the selected ID without another record");
+
+            FocusSource(source, pid, 0, true);
+            Call(source, GrantForeground);
+            const string delayed = "临时锁住的最新文本";
+            PublishNative(history.Handle, 13, System.Text.Encoding.Unicode.GetBytes(delayed + "\0"), 0, null);
+            Need(Call(source, HoldClipboard) == 1, "independent test process acquired clipboard lock");
+            try
+            {
+                Call(listener.Handle, 0x0312, hotkey);
+                Pump(780); // Longer than the original eight fast retries.
+                Need(history.Visible && store.Search(delayed, null, null, false, 0).Count == 0, "locked revision waits");
+                uint pending = Native.GetClipboardSequenceNumber();
+                Need(history.TryTakeNumber(Keys.D1, false) && history.Visible && Native.GetClipboardSequenceNumber() == pending &&
+                    store.Find(old.Id).CopiedUtc == promoted.CopiedUtc, "number shortcut cannot overwrite an unread revision");
+            }
+            finally { Need(Call(source, ReleaseClipboard) == 1, "test process released clipboard"); }
+            WaitFor(delegate { return list.VirtualListSize > 0 && list.Items[0].Text.Contains(delayed) &&
+                    list.SelectedIndices.Count == 1 && list.SelectedIndices[0] == 0; },
+                "released revision replaces and selects the visible head", 3500);
+            const string justBeforeEnter = "回车前一刻刚复制";
+            PublishNative(history.Handle, 13, System.Text.Encoding.Unicode.GetBytes(justBeforeEnter + "\0"), 0, null);
+            var enter = Message.Create(history.Handle, 0x0100, (IntPtr)Keys.Enter, (IntPtr)1);
+            var handler = typeof(HistoryWindow).GetMethod("ProcessCmdKey", System.Reflection.BindingFlags.Instance |
+                System.Reflection.BindingFlags.NonPublic);
+            bool consumed = (bool)handler.Invoke(history, new object[] { enter, Keys.Enter });
+            Need(consumed && !history.Visible && Clipboard.GetText() == justBeforeEnter &&
+                store.Search("", null, null, false, 0)[0].Text == justBeforeEnter,
+                "Enter resolves the latest external revision immediately before choosing the selection");
         }
 
         private static Control NamedControl(Control root, string name)
@@ -517,7 +579,8 @@ namespace ClipboardShelf
             try
             {
                 Need(EmptyClipboard(),"empty fixture clipboard");
-                PutNative(format1,data1); PutNative(format2,data2);
+                PutNative(format1,data1);
+                if (format2 != 0) PutNative(format2,data2);
             }
             finally { Native.CloseClipboard(); }
         }

@@ -11,6 +11,7 @@ namespace ClipboardShelf
         private readonly HistoryStore store;
         private readonly Action<Clip> copy;
         private readonly Action settings;
+        private Func<bool> syncClipboard;
         private readonly SearchBox search = new SearchBox();
         private readonly ComboBox scope = new ComboBox();
         private readonly ComboBox period = new ComboBox();
@@ -163,7 +164,9 @@ namespace ClipboardShelf
             {
                 if (e.Button != MouseButtons.Left) return;
                 ListViewItem hit = list.HitTest(e.Location).Item;
-                if (hit != null && hit.Index >= 0 && hit.Index < rows.Count) UseClip(rows[hit.Index]);
+                if (hit == null || hit.Index < 0 || hit.Index >= rows.Count) return;
+                Clip clicked = rows[hit.Index];
+                if (CanTake()) UseClip(clicked);
             };
             body.Controls.Add(list, 0, 3);
 
@@ -342,6 +345,11 @@ namespace ClipboardShelf
             if (Visible && !IsDisposed) LoadRows(true);
         }
 
+        internal void RefreshAfterCopy()
+        {
+            if (Visible && !IsDisposed) LoadRows(true, true);
+        }
+
         private void DatesChanged(object sender, EventArgs e)
         {
             if (adjustingRange) return;
@@ -385,10 +393,14 @@ namespace ClipboardShelf
             }
         }
 
-        private void LoadRows(bool preserve)
+        private void LoadRows(bool preserve, bool newCopy = false)
         {
             Clip selected = preserve ? Selected : null;
             int oldRow = selected == null ? 0 : list.SelectedIndices[0];
+            var top = preserve && rows.Count > 0 && list.IsHandleCreated ? list.TopItem : null;
+            int oldTop = top == null ? 0 : top.Index;
+            Clip anchor = oldTop > 0 && oldTop < rows.Count ? rows[oldTop] : null;
+            bool followHead = !preserve || (newCopy && oldRow == 0 && oldTop == 0);
             DateTime? from, until;
             GetDateRange(out from, out until);
             try
@@ -404,11 +416,20 @@ namespace ClipboardShelf
                     list.VirtualListSize = rows.Count;
                     if (rows.Count > 0)
                     {
-                        int index = selected == null ? 0 : rows.FindIndex(delegate(Clip c) { return c.Id == selected.Id; });
+                        int index = selected == null || followHead ? 0 : rows.FindIndex(delegate(Clip c) { return c.Id == selected.Id; });
                         if (index < 0) index = Math.Min(oldRow, rows.Count - 1);
                         list.SelectedIndices.Add(index);
                         list.Items[index].Focused = true;
-                        if (!preserve) list.EnsureVisible(index);
+                        if (followHead) list.EnsureVisible(0);
+                        else if (anchor != null)
+                        {
+                            int first = rows.FindIndex(delegate(Clip c) { return c.Id == anchor.Id; });
+                            // Recopying the old viewport anchor itself moves it to the head. Keep reading at
+                            // the previous depth in that case instead of jumping to its new position.
+                            if (newCopy && first == 0) first = Math.Min(oldTop, rows.Count - 1);
+                            if (first >= 0 && list.TopItem != null && list.TopItem.Index != first)
+                                list.TopItem = list.Items[first];
+                        }
                     }
                     list.Invalidate();
                 }
@@ -751,8 +772,18 @@ namespace ClipboardShelf
             status.Text = text;
         }
 
+        internal void SetClipboardSync(Func<bool> sync) { syncClipboard = sync; }
+
+        private bool CanTake()
+        {
+            if (syncClipboard == null || syncClipboard()) return true;
+            SetStatus("正在读取最新复制，请稍后再取用。", false);
+            return false;
+        }
+
         private void UseSelection()
         {
+            if (!CanTake()) return;
             Clip clip = Selected;
             if (clip != null) UseClip(clip);
         }
@@ -1071,7 +1102,7 @@ namespace ClipboardShelf
             else if (key >= Keys.NumPad1 && key <= Keys.NumPad9) index = (int)key - (int)Keys.NumPad1;
             else return false;
             if (!Visible || !Enabled || (!search.Focused && !list.Focused)) return false;
-            if (!isRepeat && !search.Composing && index < rows.Count) UseClip(rows[index]);
+            if (!isRepeat && !search.Composing && CanTake() && index < rows.Count) UseClip(rows[index]);
             return true;
         }
 

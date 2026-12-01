@@ -53,20 +53,23 @@ struct Store12Check {
 
         let store = try HistoryStore(url: file)
         let all = try store.search("", limit: 100, offset: 0)
-        try expect("Dedup, ID and alias survived reopening", all.count == 9 && all[0].id == 8 &&
-                   all[0].favoriteName == "参考 Link_%" && all[0].text == "HTTPS://example.org/资料" &&
-                   all[0].isFavorite && all[0].copiedAt == time(1400))
-        try expect("Favorite first", all[1].id == 7)
+        let favorite = all.first { $0.id == 8 }
+        try expect("Dedup, ID and alias survived reopening", all.count == 9 &&
+                   favorite?.favoriteName == "参考 Link_%" && favorite?.text == "HTTPS://example.org/资料" &&
+                   favorite?.isFavorite == true && favorite?.copiedAt == time(1400))
+        try expect("All history sorts by copy time, including favorites",
+                   all.first?.copiedAt == time(1502) && all.last?.id == 7 &&
+                   all.map(\.copiedAt) == all.map(\.copiedAt).sorted(by: >))
         try expect("Case-insensitive literal alias search",
                    try store.search("lInK_%", limit: 10, offset: 0).map(\.id) == [8])
         try expect("Unordered terms can span alias and original text",
                    try store.search("资料　\t Link_%\nEXAMPLE.org", limit: 5, offset: 0).map(\.id) == [8])
         try expect("Every search term is required", try store.search("参考 missing", limit: 20, offset: 0).isEmpty)
-        try expect("Whitespace alone preserves favorite-first ordering",
+        try expect("Whitespace alone preserves chronological ordering",
                    try store.search("　 \t\n", limit: 100, offset: 0).map(\.id) == all.map(\.id))
         try expect("Quotes and punctuation are literal", try store.search("资料 '", limit: 20, offset: 0).isEmpty)
-        try expect("Equal timestamps sort by descending ID",
-                   all.filter { $0.copiedAt == time(1410) }.map(\.text) == ["适用新版","https://swift.org/"])
+        try expect("Events in the same clock tick retain copy order",
+                   all.filter { (1410..<1410.001).contains($0.copiedAt.timeIntervalSince1970) }.map(\.text) == ["适用新版","https://swift.org/"])
         let combined = HistoryFilter(start: time(1400), end: time(1410), favoritesOnly: true, kind: .link)
         try expect("Intersect date, keyword, favorite and kind",
                    try store.search("参考 example", filter: combined, limit: 1, offset: 0).map(\.id) == [8])

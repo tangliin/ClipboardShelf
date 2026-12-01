@@ -195,7 +195,7 @@ namespace ClipboardShelf
             if (String.IsNullOrEmpty(text)) return null;
             Clip old;
             byText.TryGetValue(text, out old);
-            return Save(new Clip(old == null ? Guid.NewGuid() : old.Id, text, utcNow(),
+            return Save(new Clip(old == null ? Guid.NewGuid() : old.Id, text, CopyTime(),
                           old != null && old.Favorite, old == null ? "" : old.Name), old);
         }
 
@@ -267,13 +267,13 @@ namespace ClipboardShelf
                 // Leave an existing, intact payload in place when recopying or renaming.
                 string existing = ImagePath(old.Id);
                 if (!IntactImage(existing,png.Length,digest)) WriteImage(existing,png);
-                return Save(old.With(old.Id,utcNow(),old.Favorite,old.Name),old);
+                return Save(old.With(old.Id,CopyTime(),old.Favorite,old.Name),old);
             }
             using (var stream = new MemoryStream(png,false))
             using (var image = Image.FromStream(stream,false,true))
                 if (image.RawFormat.Guid != ImageFormat.Png.Guid || image.Width != w || image.Height != h)
                     throw new InvalidDataException("图片格式不正确。");
-            Clip clip = Clip.ImageItem(Guid.NewGuid(),utcNow(),false,"",w,h,png.Length,digest);
+            Clip clip = Clip.ImageItem(Guid.NewGuid(),CopyTime(),false,"",w,h,png.Length,digest);
             string path = ImagePath(clip.Id);
             WriteImage(path,png);
             try { return Save(clip,null); }
@@ -310,8 +310,26 @@ namespace ClipboardShelf
             if (!AbsolutePaths(paths)) throw new InvalidDataException("文件记录必须包含完整路径。");
             Clip old;
             if (byFiles.TryGetValue(String.Join("\0", paths),out old))
-                return Save(old.With(old.Id,utcNow(),old.Favorite,old.Name),old);
-            return Save(Clip.FileItem(Guid.NewGuid(),utcNow(),false,"",paths),null);
+                return Save(old.With(old.Id,CopyTime(),old.Favorite,old.Name),old);
+            return Save(Clip.FileItem(Guid.NewGuid(),CopyTime(),false,"",paths),null);
+        }
+
+        // Wall-clock samples can repeat for several clipboard revisions. Keep their arrival order
+        // within the clock tick, while respecting a real clock correction and the user's dates.
+        private DateTime CopyTime()
+        {
+            DateTime now = utcNow();
+            var newest = newestFirst.Min;
+            if (newest == null) return now;
+            long delta = newest.CopiedUtc.Ticks - now.Ticks;
+            return delta >= 0 && delta < TimeSpan.TicksPerMillisecond && newest.CopiedUtc != DateTime.MaxValue
+                ? newest.CopiedUtc.AddTicks(1) : now;
+        }
+
+        internal void MarkCopied(Guid id)
+        {
+            Clip current = Find(id);
+            if (current != null) Save(current.With(id, CopyTime(), current.Favorite, current.Name), current);
         }
 
         public void SetFavorite(Guid id, bool favorite, string name)
@@ -461,18 +479,16 @@ namespace ClipboardShelf
             DateTime until = untilLocal.HasValue ? untilLocal.Value.ToUniversalTime() : DateTime.MaxValue;
             DateTime cutoff = Cutoff();
             var search = new ResultSearch(query);
-            var favorites = new List<Clip>();
-            var ordinary = new List<Clip>();
+            var results = new List<Clip>();
             foreach (Clip clip in newestFirst)
             {
                 if (clip.CopiedUtc < from) break;
                 if (clip.CopiedUtc >= until || (!clip.Favorite && (favoritesOnly || clip.CopiedUtc < cutoff))) continue;
                 if (kind != 0 && clip.Kind != kind) continue;
                 if (!search.Matches(clip.Text, clip.Name, clip.OcrText)) continue;
-                (clip.Favorite ? favorites : ordinary).Add(clip);
+                results.Add(clip);
             }
-            favorites.AddRange(ordinary);
-            return favorites;
+            return results;
         }
 
         private DateTime Cutoff() { return utcNow().AddDays(-RetentionDays); }

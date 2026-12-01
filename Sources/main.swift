@@ -45,12 +45,12 @@ private final class ShelfApp: NSObject, NSApplicationDelegate {
         }) { [weak self] content in
             guard let self else { return }
             do {
-                let id = try self.store.record(content, at: Date())
+                let id = try self.store.record(content)
                 self.pasteQueue.append(id)
                 if case .image = content { self.imageIndex.start() }
-                self.panel.refresh()
+                self.panel.refresh(afterCopy: id)
                 if self.pasteQueue.phase == .collecting { self.syncQueue() }
-            } catch { self.reportStorageError(error) }
+            } catch { self.reportStorageError(error); throw error }
         }
         panel = HistoryPanel(search: { [unowned self] query, filter, limit, offset in
             try store.search(query, filter: filter, limit: limit, offset: offset)
@@ -64,7 +64,7 @@ private final class ShelfApp: NSObject, NSApplicationDelegate {
         }, getDays: { [unowned self] in retentionDays }, setDays: { [unowned self] days in
             try prune(days: days)
             prefs.set(days, forKey: "RetentionDays")
-        }, loadContent: store.content, loadThumbnail: store.thumbnail)
+        }, loadContent: store.content, loadThumbnail: store.thumbnail, syncClipboard: capture.captureChange)
         imageIndex = ImageTextIndex(store: store) { [weak self] in self?.panel.refresh() }
         panel.configureStorage(read: store.storageUsage, set: store.setStorageLimit)
         panel.configureRecognition(read: store.recognizedText, copy: { [unowned self] text in
@@ -148,13 +148,17 @@ private final class ShelfApp: NSObject, NSApplicationDelegate {
         switch action {
         case .start:
             guard !paused, pasteQueue.phase == .idle else { return }
-            capture.captureChange() // Flush the last pre-session copy outside the queue.
+            guard capture.captureChange() else {
+                panel.showPasteHint("上一条复制尚未就绪，请再开始收集。"); return
+            }
             pasteQueue.start()
             panel.showPasteHint("已开始收集。复制所需内容后，选择「结束并复制第一条」。")
             if panel.isVisible && NSApp.isActive { panel.dismiss(); restoreFocus() }
         case .finish:
             guard pasteQueue.phase == .collecting else { return }
-            if !paused { capture.captureChange() } // Include the last copy even before the next poll.
+            guard capture.captureChange() else {
+                panel.showPasteHint("正在等待最后一条复制，请再结束收集。"); return
+            }
             pasteQueue.finish()
             if pasteQueue.phase == .ready { performQueue(.next); return }
             panel.showPasteHint("收集已结束，没有新复制的内容。")
@@ -162,7 +166,7 @@ private final class ShelfApp: NSObject, NSApplicationDelegate {
             guard pasteQueue.phase == .ready, panel.allowsQueueShortcut else { return }
             let index = pasteQueue.position + 1, total = pasteQueue.count
             do {
-                let copied = try pasteQueue.take { [unowned self] id in _ = try capture.copy(store.content(id: id)) }
+                let copied = try pasteQueue.take { [unowned self] id in _ = try copyHistory(id: id) }
                 guard copied else { return }
                 autoPaste.cancel()
                 if panel.isVisible && NSApp.isActive { panel.dismiss(); restoreFocus() }
@@ -306,9 +310,15 @@ private final class ShelfApp: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func copyHistory(id: Int64) throws -> Int {
+        let revision = try store.copy(id: id, writing: capture.copy, onHistoryError: reportStorageError)
+        panel.refresh(afterCopy: id)
+        return revision
+    }
+
     private func select(_ clip: Clip) {
         let revision: Int
-        do { revision = try capture.copy(store.content(for: clip)) }
+        do { revision = try copyHistory(id: clip.id) }
         catch {
             showError("无法复制这条记录", error.localizedDescription)
             return
