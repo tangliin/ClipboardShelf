@@ -45,8 +45,28 @@ namespace ClipboardShelf
                 {
                     var stdout = process.StandardOutput.ReadToEndAsync();
                     var stderr = process.StandardError.ReadToEndAsync();
-                    using (var input = process.StandardInput.BaseStream)
-                        if (png != null) input.Write(png, 0, png.Length);
+                    // Framework may already have emitted the console encoding's preamble when it
+                    // created StandardInput. Use its text writer for both the header and the body.
+                    try
+                    {
+                        using (var input = process.StandardInput)
+                        {
+                            input.AutoFlush = false;
+                            if (png == null) input.WriteLine("PROBE");
+                            else
+                            {
+                                input.WriteLine("PNG " + png.Length.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                                const int chunk = 48 * 1024;
+                                for (int i = 0; i < png.Length; i += chunk)
+                                    input.WriteLine(Convert.ToBase64String(png, i, Math.Min(chunk, png.Length - i)));
+                            }
+                        }
+                    }
+                    catch (IOException)
+                    {
+                        // The worker may report an unavailable system before reading the payload.
+                        // Its reply, exit code and the deadline below still have to be checked.
+                    }
                     process.WaitForExit();
                     Task.WaitAll(stdout, stderr);
                     cancel.ThrowIfCancellationRequested();
