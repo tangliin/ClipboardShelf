@@ -81,12 +81,14 @@ struct StorageUsage {
 }
 
 final class HistoryStore {
+    private let clock: () -> Date
     private let url: URL
     private let database: OpaquePointer
     // A transaction holds the same lock across several statement helpers.
     private let lock = NSRecursiveLock()
 
-    init(url: URL) throws {
+    init(url: URL, clock: @escaping () -> Date = Date.init) throws {
+        self.clock = clock
         self.url = url
         let directory = url.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true,
@@ -132,6 +134,12 @@ final class HistoryStore {
             if version < 2 { try migrateToVersion2() }
             if version < 3 { try migrateToVersion3() }
             if version < 4 { try migrateToVersion4() }
+            // Additive indexes also work with an existing v1.6 database. The older
+            // favorite-prefixed indexes still serve the favorites-only views.
+            try execute("""
+                CREATE INDEX IF NOT EXISTS clips_recent ON clips(copied_at DESC,id DESC);
+                CREATE INDEX IF NOT EXISTS clips_kind_recent ON clips(kind,copied_at DESC,id DESC);
+                """)
             try execute("COMMIT;")
         } catch {
             try? execute("ROLLBACK;")
@@ -323,7 +331,7 @@ final class HistoryStore {
     }
 
     @discardableResult
-    func record(_ content: ClipContent, at date: Date) throws -> Int64 {
+    func record(_ content: ClipContent, at date: Date? = nil) throws -> Int64 {
         let label: String
         let kind: ClipKind
         let bytes: Data
@@ -348,7 +356,7 @@ final class HistoryStore {
                   DO UPDATE SET copied_at = MAX(clips.copied_at,excluded.copied_at) RETURNING id;
                 """) { stmt in
                 try bind(label, to: stmt, at: 1)
-                try check(sqlite3_bind_double(stmt, 2, date.timeIntervalSince1970))
+                try check(sqlite3_bind_double(stmt, 2, try copyTime(date)))
                 try check(sqlite3_bind_int(stmt, 3, kind.rawValue))
                 try bind(hash, to: stmt, at: 4)
                 try bind(bytes, to: stmt, at: 5)
@@ -419,18 +427,47 @@ final class HistoryStore {
     }
 
     @discardableResult
-    func record(_ text: String, at date: Date) throws -> Int64 {
+    func record(_ text: String, at date: Date? = nil) throws -> Int64 {
         try withinBudget {
             try statement("""
                 INSERT INTO clips(text, copied_at, kind) VALUES (?, ?, ?)
                 ON CONFLICT(text) WHERE kind < 2 DO UPDATE SET copied_at = MAX(clips.copied_at, excluded.copied_at) RETURNING id;
                 """) { stmt in
                 try bind(text, to: stmt, at: 1)
-                try check(sqlite3_bind_double(stmt, 2, date.timeIntervalSince1970))
+                try check(sqlite3_bind_double(stmt, 2, try copyTime(date)))
                 try check(sqlite3_bind_int(stmt, 3, ClipKind.isLink(text) ? 1 : 0))
                 return try returnedID(stmt)
             }
         }
+    }
+
+    // Keep historical dates intact while ordering successive copies within the
+    // same clock tick, even when a repeat keeps its older stable ID.
+    private func copyTime(_ explicitDate: Date? = nil) throws -> Double {
+        let now = (explicitDate ?? clock()).timeIntervalSince1970
+        return try statement("SELECT copied_at FROM clips ORDER BY copied_at DESC,id DESC LIMIT 1;") { stmt in
+            let result = sqlite3_step(stmt)
+            if result == SQLITE_DONE { return now }
+            guard result == SQLITE_ROW else { throw HistoryError.storage(result) }
+            let latest = sqlite3_column_double(stmt, 0)
+            return latest >= now && latest - now < 0.001 ? latest.nextUp : now
+        }
+    }
+
+    // The system clipboard write is the success boundary. A database failure
+    // after that must not turn a completed copy into a failed queue entry.
+    func copy(id: Int64, writing write: (ClipContent) throws -> Int, onHistoryError: (Error) -> Void) throws -> Int {
+        let revision = try write(content(id: id))
+        do {
+            try withinBudget {
+                try statement("UPDATE clips SET copied_at=MAX(copied_at,?) WHERE id=?;") { stmt in
+                    try check(sqlite3_bind_double(stmt, 1, try copyTime()))
+                    try check(sqlite3_bind_int64(stmt, 2, id))
+                    try finish(stmt)
+                }
+            }
+        } catch { onHistoryError(error) }
+        return revision
     }
 
     private func returnedID(_ stmt: OpaquePointer) throws -> Int64 {
@@ -494,7 +531,7 @@ final class HistoryStore {
         let whereClause = conditions.isEmpty ? "" : " WHERE " + conditions.joined(separator: " AND ")
         return try statement("""
             SELECT id, text, copied_at, is_favorite, favorite_name, kind, \(hasTerms ? searchable : "NULL") FROM \(from)\(whereClause)
-            ORDER BY is_favorite DESC, copied_at DESC, id DESC LIMIT ?1 OFFSET ?2;
+            ORDER BY copied_at DESC, id DESC LIMIT ?1 OFFSET ?2;
             """) { stmt in
             try check(sqlite3_bind_int64(stmt, 1, Int64(limit)))
             try check(sqlite3_bind_int64(stmt, 2, Int64(max(offset, 0))))

@@ -75,6 +75,7 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
     private let setFavorite: (Int64, Bool, String) throws -> Void
     private let preview = ClipPreview()
     private let loadContent: (Clip) throws -> ClipContent
+    private let syncClipboard: () -> Bool
     private let thumbnails: HistoryThumbnails?
     private let scope = NSSegmentedControl(labels: ["全部记录", "收藏夹"], trackingMode: .selectOne, target: nil, action: nil)
     private let periods = NSPopUpButton()
@@ -154,7 +155,8 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
          getDays: @escaping () -> Int,
          setDays: @escaping (Int) throws -> Void,
          loadContent: @escaping (Clip) throws -> ClipContent = { .text($0.text) },
-         loadThumbnail: HistoryThumbnails.Load? = nil) {
+         loadThumbnail: HistoryThumbnails.Load? = nil, syncClipboard: @escaping () -> Bool = { true }) {
+        self.syncClipboard = syncClipboard
         self.thumbnails = loadThumbnail.map(HistoryThumbnails.init)
         self.loadContent = loadContent
         self.search = search
@@ -267,6 +269,7 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
     var isVisible: Bool { window.isVisible }
 
     func show() {
+        let current = syncClipboard()
         if !didPosition {
             window.center()
             didPosition = true
@@ -277,6 +280,7 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
         daysField.stringValue = String(getDays())
         load(limit: pageSize, preservingID: nil)
         if let hint = nextPasteHint { note(hint); nextPasteHint = nil }
+        else if !current { note("正在等待新复制的内容。") }
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
         window.makeFirstResponder(query)
@@ -293,11 +297,33 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
         window.orderOut(nil)
     }
 
-    func refresh() {
+    func refresh(afterCopy copiedID: Int64? = nil) {
         guard isVisible, !savingLimit else { return }
         preview.refreshRecognition()
         if settingsSheet.sheetParent != nil { refreshStorage() }
-        load(limit: max(pageSize, clips.count), preservingID: selected?.id)
+
+        let top = table.visibleRect.minY
+        let atTop = top <= 0.5
+        let followLatest = copiedID != nil && atTop && table.selectedRow <= 0 && window.attachedSheet == nil
+        let first = table.rows(in: table.visibleRect).location
+        var anchor: (id: Int64, inset: CGFloat)?
+        if !atTop && clips.indices.contains(first) {
+            // The visible row itself can be copied to the top. Anchor to an
+            // adjacent row in that case so an older reading position stays put.
+            let neighbor = first + 1 < clips.count ? first + 1 : max(0, first - 1)
+            let index = clips[first].id == copiedID ? neighbor : first
+            if clips[index].id != copiedID {
+                anchor = (clips[index].id, top - table.rect(ofRow: index).minY)
+            }
+        }
+        var limit = max(pageSize, clips.count)
+        if copiedID != nil && canLoadMore && table.selectedRow == clips.count - 1 { limit += 1 }
+        load(limit: limit, preservingID: followLatest ? nil : selected?.id)
+        if let anchor, let index = clips.firstIndex(where: { $0.id == anchor.id }) {
+            table.scroll(NSPoint(x: 0, y: table.rect(ofRow: index).minY + anchor.inset))
+        } else if atTop && !clips.isEmpty {
+            table.scrollRowToVisible(0)
+        }
     }
 
     private func buildWindow() {
@@ -306,10 +332,12 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
         window.minSize = NSSize(width: 540, height: 384)
         window.backgroundColor = ShelfPalette.paper
         window.pickResult = { [weak self] row in
-            guard let self, self.clips.indices.contains(row) else { return }
+            guard let self else { return }
+            guard self.checkLatestCopy() else { return }
+            guard self.clips.indices.contains(row) else { return }
             self.table.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
             self.table.scrollRowToVisible(row)
-            self.acceptSelected()
+            self.choose(self.clips[row])
         }
         NotificationCenter.default.addObserver(self, selector: #selector(recordingFocusLost(_:)),
                                                name: NSWindow.willCloseNotification, object: window)
@@ -823,7 +851,13 @@ final class HistoryPanel: NSObject, NSTableViewDataSource, NSTableViewDelegate, 
         }
     }
 
+    private func checkLatestCopy() -> Bool {
+        guard syncClipboard() else { note("新复制的内容尚未就绪，请再试一次。"); return false }
+        return true
+    }
+
     @objc private func acceptSelected() {
+        guard checkLatestCopy() else { return }
         guard let clip = selected else { return }
         choose(clip)
     }
