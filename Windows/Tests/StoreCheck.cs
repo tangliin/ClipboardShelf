@@ -255,18 +255,21 @@ namespace ClipboardShelf
                     throw new Exception("This runner requires native OCR but no available engine was found.");
                 return;
             }
-            Check(probe.Kind == "OK", "native OCR language probe failed");
+            Check(probe.Kind == "OK" && !String.IsNullOrWhiteSpace(probe.Profile),
+                "native OCR language probe failed (" + probe.Kind + ", " + probe.Text + ")");
             Console.WriteLine("Native system OCR languages: " + probe.Profile);
             if (probe.Profile.IndexOf("en", StringComparison.OrdinalIgnoreCase) >= 0)
             {
                 OcrReply english = WindowsOcr.Run(SampleImage("SHELF 927"), CancellationToken.None);
                 Check(english.Kind == "OK" && english.Text.IndexOf("SHELF", StringComparison.OrdinalIgnoreCase) >= 0 &&
-                    english.Text.Contains("927"), "native OCR recognizes synthetic English pixels");
+                    english.Text.Contains("927"), "native OCR recognizes synthetic English pixels (" +
+                    (english.Kind == "OK" ? "text length " + english.Text.Length : english.Kind + ", " + english.Text) + ")");
             }
             if (probe.Profile.IndexOf("zh", StringComparison.OrdinalIgnoreCase) >= 0)
             {
                 OcrReply chinese = WindowsOcr.Run(SampleImage("中文文字"), CancellationToken.None);
-                Check(chinese.Kind == "OK" && chinese.Text.Contains("中文"), "native OCR recognizes synthetic Chinese pixels");
+                Check(chinese.Kind == "OK" && chinese.Text.Contains("中文"), "native OCR recognizes synthetic Chinese pixels (" +
+                    (chinese.Kind == "OK" ? "text length " + chinese.Text.Length : chinese.Kind + ", " + chinese.Text) + ")");
             }
         }
 
