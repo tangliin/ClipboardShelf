@@ -249,6 +249,8 @@ namespace ClipboardShelf
                         Check(takes == 8 && !panel.Visible && copied.FileCount == 2, "copy button takes native file group");
                     }
                     CheckThumbnails(Path.Combine(temp, "inline-thumbnails"));
+                    CheckOcrAndCapacity(Path.Combine(temp, "ocr-and-capacity"));
+                    CheckQueuePanel(Path.Combine(temp, "queue-panel"));
                     Console.WriteLine("WindowCheck passed.");
                     return 0;
                 }
@@ -258,6 +260,107 @@ namespace ClipboardShelf
                     return 1;
                 }
                 finally { if (Directory.Exists(temp)) Directory.Delete(temp, true); }
+            }
+        }
+
+        private static void CheckOcrAndCapacity(string directory)
+        {
+            stage = "验证截图识别搜索、预览与复制";
+            var store = new HistoryStore(directory);
+            Clip image = store.AddImage(SamplePng(120, 40, Color.Maroon));
+            const string words = "Invoice ABC-712\r\n差旅发票核对";
+            store.SetFavorite(image.Id, true, "报销资料");
+            store.SetOcrText(image.Id, image.ImageHash, words);
+            string copiedText = null;
+            Clip taken = null;
+            using (var panel = new HistoryWindow(store, delegate(Clip clip) { taken = clip; }, delegate { }))
+            {
+                panel.ConfigureOcr(delegate { return "合成识别器"; }, delegate(string value) { copiedText = value; });
+                panel.ShowHistory();
+                var box = Find<TextBox>(panel, c => c.AccessibleName == "搜索内容或收藏名称");
+                var list = Find<ListView>(panel, c => true);
+                box.Text = "报销 发票";
+                Check(list.VirtualListSize == 1 && ((ResultRow)list.Items[0].Tag).SnippetMatches.Count > 0 &&
+                    list.Items[0].Text.Contains("发票"), "alias + OCR words match and recognized text is visible");
+                InspectPreview(list, "图片预览", delegate(Form dialog)
+                {
+                    var tabs = Find<TabControl>(dialog, c => true);
+                    var body = Find<RichTextBox>(dialog, c => c.AccessibleName == "已识别文字");
+                    Check(tabs.SelectedTab.Text == "图中文字" && body.ReadOnly && body.Text.Contains("Invoice ABC-712"),
+                        "OCR match opens selectable text alongside the original image");
+                    Find<Button>(dialog, c => c.Text == "复制图中文字").PerformClick();
+                    Check(copiedText == words && taken == null, "copy recognized text preserves original line endings");
+                    int at = body.Text.IndexOf("发票", StringComparison.Ordinal);
+                    body.Select(at, 2);
+                    Command(body, Keys.Control | Keys.C, false);
+                    Check(copiedText == "发票", "copying selected OCR text uses the same marked-text path");
+                }, Keys.Escape);
+                Key(list, Keys.Enter);
+                Check(taken != null && taken.Id == image.Id && taken.Kind == 3, "Enter on OCR search returns the original image");
+            }
+
+            stage = "验证设置里的已用容量和上限";
+            store.SetMaxBytes(1);
+            bool confirm = false;
+            int changed = 0;
+            using (var form = new Form())
+            using (var feedback = new Label())
+            {
+                var storage = new StorageOptions(store, delegate { return confirm; }, delegate { ++changed; }, feedback);
+                form.Controls.Add(storage);
+                form.Show();
+                var usage = Find<Label>(storage, c => c.AccessibleName == "当前存储占用");
+                var cap = Find<ComboBox>(storage, c => c.AccessibleName == "容量上限");
+                var apply = Find<Button>(storage, c => c.Text == "应用上限");
+                Check(usage.Text.Contains(StorageOptions.FormatSize(store.ImageBytes)) && usage.Text.Contains("收藏已超出"),
+                    "capacity shows image usage and explains protected favorites");
+                int tiny = cap.SelectedIndex;
+                cap.SelectedIndex = 1;
+                apply.PerformClick();
+                Check(store.MaxBytes == 100L * 1024 * 1024 && changed == 1 && feedback.Text.Contains("已保存"), "apply chosen budget");
+                cap.SelectedIndex = tiny;
+                apply.PerformClick();
+                Check(changed == 1 && store.MaxBytes > 1, "declining immediate cleanup preserves budget");
+                confirm = true;
+                apply.PerformClick();
+                Check(store.MaxBytes == 1 && changed == 2 && store.Find(image.Id) != null, "confirm lower budget preserves favorite");
+            }
+        }
+
+        private static void CheckQueuePanel(string directory)
+        {
+            stage = "验证连续粘贴进度、取消和失败重试";
+            var store = new HistoryStore(directory);
+            var queue = new PasteQueue();
+            var a = store.Add("合成第一段");
+            var b = store.Add("合成第二段");
+            using (var panel = new HistoryWindow(store, delegate { }, delegate { }))
+            {
+                panel.ConfigureQueue(queue, delegate { if (!queue.Collecting && !queue.Ready) queue.Start(20); else queue.Finish(); });
+                panel.ShowHistory();
+                Find<Button>(panel, c => c.Text == "连续粘贴…").PerformClick();
+                queue.Record(a, 20);
+                queue.Record(null, 21);
+                queue.Record(a, 22);
+                queue.Record(a, 22);
+                queue.Record(a, 23);
+                queue.Record(b, 24);
+                var progress = Find<Label>(panel, c => c.AccessibleName == "连续粘贴进度");
+                Check(queue.Total == 3 && progress.Text.Contains("3 条"), "distinct copy revisions preserve intentional duplicate entries");
+                Find<Button>(panel, c => c.Text == "结束并复制第一条").PerformClick();
+                Check(queue.Ready && progress.Text.Contains("1 / 3"), "queue freezes in copy order");
+                try { queue.Take(delegate { throw new IOException("模拟写入失败"); }); }
+                catch (IOException) { }
+                Check(queue.Taken == 0 && queue.Failed, "failed native write does not consume a queue item");
+                queue.Take(delegate(Guid id) { Check(id == a.Id && !queue.Take(delegate { }), "retry writes once, even if reentered"); });
+                Check(queue.Taken == 1 && !queue.Failed, "successful retry advances exactly once");
+                try { queue.Take(delegate { throw new IOException("模拟文件移走"); }); }
+                catch (IOException) { }
+                Find<Button>(panel, c => c.Text == "跳过此条").PerformClick();
+                Check(queue.Taken == 2 && progress.Text.Contains("3 / 3"), "skip requires explicit action");
+                Find<Button>(panel, c => c.Text == "取消队列").PerformClick();
+                Check(!queue.Ready && !queue.Collecting && queue.Total == 0 && !queue.Take(delegate { }),
+                    "cancel releases every pending item");
             }
         }
 
@@ -482,7 +585,7 @@ namespace ClipboardShelf
         }
 
         // Supply modifier flags to the form command route without synthesizing input on the desktop.
-        private static bool Command(Form form, Keys chord, bool repeat)
+        private static bool Command(Control form, Keys chord, bool repeat)
         {
             Message message = Message.Create(form.Handle, 0x0100, (IntPtr)(int)(chord & Keys.KeyCode),
                 new IntPtr(repeat ? (1 << 30) | 1 : 1));

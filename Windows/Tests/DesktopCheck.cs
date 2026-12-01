@@ -206,6 +206,8 @@ namespace ClipboardShelf
                                 panel.Hide();
                             }
                         }
+                        stage = "ordered manual paste through the production tray listener";
+                        CheckQueueSession(Path.Combine(temp, "queue-tray"), source, pid);
                         Console.WriteLine("Passed Windows two-process clipboard capture, privacy markers, physical hotkey registration, native paste, password and changed-focus fallback.");
                     }
                     finally
@@ -216,6 +218,128 @@ namespace ClipboardShelf
                 }
             }
             finally { if (Directory.Exists(temp)) Directory.Delete(temp, true); }
+        }
+
+        private static T TrayField<T>(TrayApp tray, string field)
+        {
+            return (T)typeof(TrayApp).GetField(field, System.Reflection.BindingFlags.NonPublic |
+                System.Reflection.BindingFlags.Instance).GetValue(tray);
+        }
+
+        private static void CheckQueueSession(string directory, IntPtr source, uint pid)
+        {
+            Directory.CreateDirectory(directory);
+            File.WriteAllText(Path.Combine(directory, "auto-paste.enabled"), "1");
+            Clipboard.SetText("before the synthetic queue");
+            FocusSource(source, pid, 0, true);
+            using (var tray = new TrayApp(directory))
+            {
+                var command = TrayField<ToolStripMenuItem>(tray, "queueCommand");
+                var queue = TrayField<PasteQueue>(tray, "queue");
+                var store = TrayField<HistoryStore>(tray, "store");
+                var listener = TrayField<Listener>(tray, "window");
+                Call(source, GrantForeground);
+                CheckSettingsDialog(tray);
+                FocusSource(source, pid, 0, true);
+                command.PerformClick();
+                Need(queue.Collecting && queue.Total == 0, "start requires future copies");
+                Clipboard.SetText("第一段");
+                WaitFor(delegate { return queue.Total == 1; }, "listener captures first revision", 2500);
+                MediaClipboard.WriteText("合成 OCR 选中文字");
+                WaitFor(delegate { return TrayField<uint>(tray, "lastSequence") == Native.GetClipboardSequenceNumber(); },
+                    "listener checked marked OCR write", 2500);
+                Need(queue.Total == 1 && store.Search("合成 OCR", null, null, false, 0).Count == 0,
+                    "own OCR clipboard output is not collected or recorded");
+                Clipboard.SetText("第一段");
+                WaitFor(delegate { return queue.Total == 2; }, "a second external copy of the same text is included", 2500);
+                Clipboard.SetText("final segment");
+                WaitFor(delegate { return queue.Total == 3; }, "listener captures the last external revision", 2500);
+                command.PerformClick();
+                Need(queue.Ready && queue.Taken == 1 && Clipboard.GetText() == "第一段", "finish writes the first native item");
+                Need((Call(source, State) & Empty) != 0, "queue does not auto-paste into the target with auto-paste enabled");
+
+                // Confirm the failure path using the same Windows listener that receives WM_HOTKEY.
+                Action next = delegate
+                {
+                    if (TrayField<bool>(tray, "queueKeyRegistered")) Call(listener.Handle, 0x0312, 3);
+                    else command.PerformClick();
+                };
+                store.Delete(store.Search("第一段", null, null, false, 0)[0].Id);
+                next();
+                Need(queue.Failed && queue.Taken == 1 && Clipboard.GetText() == "第一段",
+                    "a cleaned-up pending item neither advances nor clobbers the clipboard");
+                TrayField<ToolStripMenuItem>(tray, "queueSkip").PerformClick();
+                next();
+                Need(!queue.Ready && queue.Taken == 3 && Clipboard.GetText() == "final segment" &&
+                    !TrayField<bool>(tray, "queueKeyRegistered") && (Call(source, State) & Empty) != 0,
+                    "skip and next finish in order, release the shortcut and leave the target untouched");
+                var chord = TrayField<Shortcut>(tray, "shortcut");
+                bool reserved = Native.RegisterHotKey(listener.Handle, 79, chord.Modifiers | 4u | 0x4000u, (uint)chord.Key);
+                try
+                {
+                    command.PerformClick();
+                    Clipboard.SetText("冲突回退一");
+                    WaitFor(delegate { return queue.Total == 1; }, "new queue accepts first item", 2500);
+                    Clipboard.SetText("冲突回退二");
+                    WaitFor(delegate { return queue.Total == 2; }, "new queue accepts second item", 2500);
+                    command.PerformClick();
+                    Need(queue.Ready && !TrayField<bool>(tray, "queueKeyRegistered") && queue.Hint.Contains("托盘"),
+                        "an occupied next shortcut leaves the tray and history actions available");
+                    TrayField<ToolStripMenuItem>(tray, "queueCancel").PerformClick();
+                    Need(queue.Total == 0 && !queue.Collecting && !queue.Ready, "tray cancellation clears pending native writes");
+                }
+                finally { if (reserved) Native.UnregisterHotKey(listener.Handle, 79); }
+            }
+        }
+
+        private static Control NamedControl(Control root, string name)
+        {
+            if (root.AccessibleName == name) return root;
+            foreach (Control child in root.Controls)
+            {
+                Control found = NamedControl(child, name);
+                if (found != null) return found;
+            }
+            return null;
+        }
+
+        private static void CheckSettingsDialog(TrayApp tray)
+        {
+            Exception error = null;
+            bool inspected = false;
+            using (var timer = new System.Windows.Forms.Timer { Interval = 45 })
+            {
+                timer.Tick += delegate
+                {
+                    Form settings = TrayField<Form>(tray, "settings");
+                    if (settings == null || !settings.Visible) return;
+                    timer.Stop();
+                    try
+                    {
+                        settings.Size = settings.MinimumSize;
+                        var tabs = (TabControl)NamedControl(settings, "设置分类");
+                        Need(tabs.TabPages.Count == 2 && tabs.SelectedTab.Text == "历史与存储",
+                            "settings group history/storage and shortcut/paste controls");
+                        var budget = (ComboBox)NamedControl(tabs.SelectedTab, "容量上限");
+                        tabs.SelectedTab.ScrollControlIntoView(budget);
+                        Need(budget.Focus() && budget.Focused && budget.SelectedItem.ToString() == "不限",
+                            "storage budget reachable in compact settings");
+                        tabs.SelectedIndex = 1;
+                        var key = (ComboBox)NamedControl(tabs.SelectedTab, "主键");
+                        tabs.SelectedTab.ScrollControlIntoView(key);
+                        Need(key.Focus() && key.Focused && key.SelectedItem != null,
+                            "shortcut editor reachable by keyboard in compact settings");
+                        inspected = true;
+                    }
+                    catch (Exception ex) { error = ex; }
+                    finally { settings.Close(); }
+                };
+                timer.Start();
+                foreach (ToolStripItem item in TrayField<ContextMenuStrip>(tray, "menu").Items)
+                    if (item.Text == "设置…") { item.PerformClick(); break; }
+            }
+            if (error != null) throw error;
+            Need(inspected, "tray settings modal opened on the isolated desktop");
         }
 
         private static void FocusSource(IntPtr source, uint pid, int index, bool clear)
