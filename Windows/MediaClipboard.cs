@@ -14,11 +14,11 @@ namespace ClipboardShelf
         internal string Text;
         internal byte[] Png;
         internal string[] Paths;
-        internal void Save(HistoryStore store)
+        internal Clip Save(HistoryStore store)
         {
-            if (Paths != null) store.AddFiles(Paths);
-            else if (Png != null) store.AddImage(Png);
-            else if (!String.IsNullOrEmpty(Text)) store.Add(Text);
+            if (Paths != null) return store.AddFiles(Paths);
+            if (Png != null) return store.AddImage(Png);
+            return String.IsNullOrEmpty(Text) ? null : store.Add(Text);
         }
     }
 
@@ -289,8 +289,22 @@ namespace ClipboardShelf
             return dib;
         }
 
+        internal static byte[] WriteText(string text)
+        {
+            var data = new DataObject();
+            byte[] nonce = Guid.NewGuid().ToByteArray();
+            using (var marker = new MemoryStream(nonce, false))
+            {
+                data.SetData(ClipboardReader.OwnFormat, false, marker);
+                data.SetText(text, TextDataFormat.UnicodeText);
+                Clipboard.SetDataObject(data, true, 4, 35);
+            }
+            return nonce;
+        }
+
         internal static byte[] Write(HistoryStore store, Clip clip)
         {
+            if (clip.Kind < 3) return WriteText(clip.Text);
             var data = new DataObject();
             byte[] nonce = Guid.NewGuid().ToByteArray();
             using (var marker = new MemoryStream(nonce,false))
@@ -310,7 +324,7 @@ namespace ClipboardShelf
                         Clipboard.SetDataObject(data,true,4,35);
                     }
                 }
-                else if (clip.Kind == 4)
+                else
                 {
                     string[] paths = clip.FilePaths;
                     var group = new StringCollection();
@@ -326,11 +340,6 @@ namespace ClipboardShelf
                         data.SetData("Preferred DropEffect",false,effect);
                         Clipboard.SetDataObject(data,true,4,35);
                     }
-                }
-                else
-                {
-                    data.SetText(clip.Text,TextDataFormat.UnicodeText);
-                    Clipboard.SetDataObject(data,true,4,35);
                 }
             }
             return nonce;
