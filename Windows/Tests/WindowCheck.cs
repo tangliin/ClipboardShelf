@@ -252,6 +252,7 @@ namespace ClipboardShelf
                     CheckOcrAndCapacity(Path.Combine(temp, "ocr-and-capacity"));
                     CheckQueuePanel(Path.Combine(temp, "queue-panel"));
                     CheckLiveOrder(Path.Combine(temp, "live-order"));
+                    CheckPaging(Path.Combine(temp, "paging"));
                     Console.WriteLine("WindowCheck passed.");
                     return 0;
                 }
@@ -265,6 +266,72 @@ namespace ClipboardShelf
         }
 
         private static string RowTitle(ListView list, int index) { return ((ResultRow)list.Items[index].Tag).Title; }
+
+        private static void CheckPaging(string directory)
+        {
+            stage = "验证分页、全库搜索、收起与回到顶部";
+            DateTime clock = DateTime.Today.AddHours(8).ToUniversalTime();
+            var store = new HistoryStore(directory, delegate { return clock; });
+            for (int i = 0; i < 169; i++)
+            {
+                string text = "分页样例 " + i.ToString("D3");
+                if (i < 80) text += " 恰好八十";
+                Clip sample = store.Add(text);
+                if (i < 20) store.SetFavorite(sample.Id, true, null);
+            }
+            using (var panel = new HistoryWindow(store, delegate { }, delegate { }))
+            {
+                panel.ShowHistory();
+                var list = Find<ListView>(panel, c => c.AccessibleName == "剪贴板历史记录");
+                var search = Find<TextBox>(panel, c => c.AccessibleName == "搜索内容或收藏名称");
+                var kind = Find<ComboBox>(panel, c => c.AccessibleName == "内容类型");
+                var period = Find<ComboBox>(panel, c => c.AccessibleName == "复制日期");
+                var scope = Find<ComboBox>(panel, c => c.AccessibleName == "记录范围");
+                var more = Find<Button>(panel, c => c.AccessibleName == "显示更多");
+                var collapse = Find<Button>(panel, c => c.AccessibleName == "收起");
+                var top = Find<Button>(panel, c => c.AccessibleName == "回到顶部");
+                kind.SelectedItem = "文本";
+                period.SelectedItem = "今天";
+                search.Text = "分页样例";
+                Check(list.VirtualListSize == 80 && more.Visible && !collapse.Visible && !top.Visible,
+                    "starts with a full page and only the more action");
+                more.PerformClick();
+                Check(list.VirtualListSize == 160 && more.Visible && collapse.Visible && top.Visible &&
+                    list.SelectedIndices[0] == 80 && list.GetItemRect(80).IntersectsWith(list.ClientRectangle),
+                    "more reveals the first new record on the second page");
+                panel.RefreshHistory();
+                Check(list.VirtualListSize == 160 && list.SelectedIndices[0] == 80, "refresh retains expanded page depth");
+                more.PerformClick();
+                Check(list.VirtualListSize == 169 && !more.Visible && collapse.Visible && list.SelectedIndices[0] == 160,
+                    "last partial page retains collapse");
+                top.PerformClick();
+                Check(list.VirtualListSize == 169 && list.TopItem.Index == 0 && list.SelectedIndices[0] == 0 &&
+                    !top.Visible && collapse.Visible && list.Focused && search.Text == "分页样例" &&
+                    (string)kind.SelectedItem == "文本" && (string)period.SelectedItem == "今天",
+                    "back to top retains expanded results and active search, type and date");
+                SendMessage(list.Handle, 0x0115, new IntPtr(3), IntPtr.Zero); // WM_VSCROLL, SB_PAGEDOWN
+                Check(list.TopItem.Index > 0 && top.Visible, "scrollbar movement reveals back to top");
+                collapse.PerformClick();
+                Check(list.VirtualListSize == 80 && more.Visible && !collapse.Visible && !top.Visible &&
+                    list.TopItem.Index == 0 && list.SelectedIndices[0] == 0 && list.Focused,
+                    "collapse returns focus and selection to the first record of one page");
+                more.PerformClick();
+                search.Text = "恰好八十";
+                Check(list.VirtualListSize == 80 && !more.Visible && !collapse.Visible && !top.Visible,
+                    "exactly one full page has no extra page; changing search resets expansion");
+                search.Text = "分页样例 000";
+                Check(list.VirtualListSize == 1 && RowTitle(list, 0).Contains("000"),
+                    "a record beyond the first two unfiltered pages is searchable");
+                search.Text = "分页样例";
+                scope.SelectedItem = "收藏夹";
+                list.EnsureVisible(19);
+                Check(top.Visible && list.VirtualListSize == 20, "scrolling a single page of favorites reveals the arrow");
+                top.PerformClick();
+                Check((string)scope.SelectedItem == "收藏夹" && list.VirtualListSize == 20 && !top.Visible &&
+                    list.SelectedIndices[0] == 0 && RowTitle(list, 0).Contains("019"),
+                    "back to top preserves the favorites view");
+            }
+        }
 
         private static void CheckLiveOrder(string directory)
         {
