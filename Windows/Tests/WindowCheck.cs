@@ -251,6 +251,7 @@ namespace ClipboardShelf
                     CheckThumbnails(Path.Combine(temp, "inline-thumbnails"));
                     CheckOcrAndCapacity(Path.Combine(temp, "ocr-and-capacity"));
                     CheckQueuePanel(Path.Combine(temp, "queue-panel"));
+                    CheckLiveOrder(Path.Combine(temp, "live-order"));
                     Console.WriteLine("WindowCheck passed.");
                     return 0;
                 }
@@ -260,6 +261,52 @@ namespace ClipboardShelf
                     return 1;
                 }
                 finally { if (Directory.Exists(temp)) Directory.Delete(temp, true); }
+            }
+        }
+
+        private static string RowTitle(ListView list, int index) { return ((ResultRow)list.Items[index].Tag).Title; }
+
+        private static void CheckLiveOrder(string directory)
+        {
+            stage = "验证最新复制和主动浏览时的刷新";
+            DateTime clock = DateTime.UtcNow;
+            var store = new HistoryStore(directory, delegate { return clock; });
+            Clip star = store.Add("收藏原文");
+            store.SetFavorite(star.Id, true, "样例收藏");
+            for (int i = 0; i < 38; i++) store.Add("样例 " + i);
+            using (var panel = new HistoryWindow(store, delegate { }, delegate { }))
+            {
+                panel.ShowHistory();
+                var list = Find<ListView>(panel, c => c.AccessibleName == "剪贴板历史记录");
+                var scope = Find<ComboBox>(panel, c => c.AccessibleName == "记录范围");
+                Check(RowTitle(list, 0) == "样例 37" && list.SelectedIndices[0] == 0, "opening selects most recent over favorites");
+                store.Add("样例 15");
+                panel.RefreshAfterCopy();
+                Check(RowTitle(list, 0) == "样例 15" && list.SelectedIndices[0] == 0, "top selection follows external recopy");
+                list.SelectedIndices.Clear();
+                list.SelectedIndices.Add(27);
+                list.EnsureVisible(27);
+                string selected = RowTitle(list, 27);
+                int before = list.TopItem.Index;
+                Check(before > 0, "test browses a scrolled viewport");
+                string anchor = RowTitle(list, before);
+                store.Add("插入首行");
+                panel.RefreshAfterCopy();
+                Check(RowTitle(list, 0) == "插入首行" && RowTitle(list, list.SelectedIndices[0]) == selected &&
+                    RowTitle(list, list.TopItem.Index) == anchor, "insertion preserves the reader's item and viewport");
+                store.Add(anchor);
+                panel.RefreshAfterCopy();
+                Check(list.TopItem.Index > 0 && RowTitle(list, list.SelectedIndices[0]) == selected,
+                    "recopying the viewport anchor itself does not pull readers to the head");
+                scope.SelectedItem = "收藏夹";
+                store.Add("另一新条");
+                panel.RefreshAfterCopy();
+                Check(list.VirtualListSize == 1 && RowTitle(list, 0) == "样例收藏", "fresh captures respect active filters");
+                scope.SelectedItem = "全部记录";
+                panel.Hide();
+                panel.ShowHistory();
+                Check(list.TopItem.Index == 0 && list.SelectedIndices[0] == 0 && RowTitle(list, 0) == "另一新条",
+                    "reopening at all records selects the newest visible entry");
             }
         }
 

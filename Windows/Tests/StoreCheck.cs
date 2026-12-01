@@ -25,11 +25,12 @@ namespace ClipboardShelf
                 CheckHistory(root);
                 CheckMedia(Path.Combine(root,"media-upgrade"));
                 CheckSearchOrder(Path.Combine(root, "search-order"));
+                CheckSameClockCopies(Path.Combine(root, "same-clock"));
                 CheckResultRows();
                 CheckCapacity(Path.Combine(root, "capacity"));
                 CheckIndex(Path.Combine(root, "ocr"));
                 CheckNativeOcr();
-                Console.WriteLine("StoreCheck passed: persistence, deduplication, multi-term search, pin order, filters, expiry, failed writes and corruption.");
+                Console.WriteLine("StoreCheck passed: persistence, deduplication, multi-term search, global recency, filters, expiry, failed writes and corruption.");
             }
             finally { Directory.Delete(root, true); }
         }
@@ -328,8 +329,8 @@ namespace ClipboardShelf
             now = now.AddMinutes(1);
             store.Add("较新的普通记录");
             var rows = store.Search(" \t ", null, null, false, 0);
-            Check(rows.Count == 4 && rows[0].Id == second.Id && rows[1].Id == first.Id
-                && rows[2].Text == "较新的普通记录" && rows[3].Text == "最早的普通记录", "favorite group first; newest first in each group");
+            Check(rows.Count == 4 && rows[0].Text == "较新的普通记录" && rows[1].Id == second.Id
+                && rows[2].Text == "最早的普通记录" && rows[3].Id == first.Id, "all records follow copy time across favorites");
             var matches = store.Search("备忘　 fiRST\t原文", null, null, false, 0);
             Check(matches.Count == 1 && matches[0].Id == first.Id && matches[0].Text == "收藏原文\r\nFirst  原样",
                   "each Unicode-whitespace-separated term can match the name or original text");
@@ -338,8 +339,34 @@ namespace ClipboardShelf
             store.Add("今天");
             store.Prune();
             rows = store.Search("", null, null, false, 0);
-            Check(rows.Count == 3 && rows[0].Id == second.Id && rows[1].Id == first.Id
-                && rows[2].Text == "今天", "pruning still follows dates across both groups");
+            Check(rows.Count == 3 && rows[0].Text == "今天" && rows[1].Id == second.Id
+                && rows[2].Id == first.Id, "pruning retains older favorites in chronological order");
+        }
+
+        private static void CheckSameClockCopies(string root)
+        {
+            DateTime now = new DateTime(2026, 2, 12, 8, 30, 0, DateTimeKind.Utc);
+            var store = new HistoryStore(root, delegate { return now; });
+            Clip a = store.Add("https://example.org/repeated"), b = store.Add("普通内容");
+            store.SetFavorite(a.Id, true, "旧链接");
+            Check(store.Search("", null, null, false, 0)[0].Id == b.Id && store.Find(a.Id).CopiedUtc == a.CopiedUtc &&
+                store.Search("旧链接", null, null, false, 0)[0].Id == a.Id, "favoriting preserves copy time and the old item stays searchable globally");
+            store.Add(a.Text);
+            store = new HistoryStore(root, delegate { return now; });
+            var all = store.Search("", null, null, false, 0);
+            Check(all.Count == 2 && all[0].Id == a.Id && all[0].CopiedUtc > all[1].CopiedUtc &&
+                all[0].Kind == 2 && all[0].Name == "旧链接" && all[0].Favorite, "fixed-clock A/B/A persists order, identity and link metadata");
+            store.MarkCopied(b.Id);
+            all = store.Search("", null, null, false, 0);
+            Check(all.Count == 2 && all[0].Id == b.Id && store.Search("旧链接", null, null, true, 2)[0].Id == a.Id,
+                "explicit take promotes an existing item without changing favorite filters");
+            var paths = new string[] { @"C:\synthetic\one.txt" };
+            Clip files = store.AddFiles(paths);
+            store.Add(a.Text);
+            Check(store.AddFiles(paths).Id == files.Id && store.Search("", null, null, false, 0)[0].Id == files.Id,
+                "duplicate file group also moves first");
+            store.MarkCopied(Guid.NewGuid());
+            Check(store.Search("", null, null, false, 0).Count == 3, "marking a removed item cannot recreate it");
         }
 
         private static void CheckHistory(string root)
